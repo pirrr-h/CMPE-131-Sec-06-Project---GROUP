@@ -13,6 +13,7 @@ interface Vehicle {
   make: string
   model: string
   seat_count: number
+  mpg: number | null
 }
 
 interface Trip {
@@ -47,6 +48,11 @@ export default function PublishRoute({ userId }: { userId: string }) {
   const [success, setSuccess] = useState('')
   const [busy, setBusy] = useState(false)
   const [matched, setMatched] = useState<{ from: Place; to: Place } | null>(null)
+  // Route distance and the region gas price fetched alongside the
+  // address match, used only for the fare estimate shown before
+  // confirming. The database recomputes the real fare at insert.
+  const [routeMiles, setRouteMiles] = useState<number | null>(null)
+  const [gasPrice, setGasPrice] = useState<number | null>(null)
 
   const loadTrips = useCallback(async () => {
     const { data } = await fetchTrips(userId)
@@ -56,7 +62,7 @@ export default function PublishRoute({ userId }: { userId: string }) {
   useEffect(() => {
     supabase
       .from('vehicles')
-      .select('vehicle_id, make, model, seat_count')
+      .select('vehicle_id, make, model, seat_count, mpg')
       .eq('user_id', userId)
       .then(({ data }) => {
         const list = (data as Vehicle[]) ?? []
@@ -67,6 +73,18 @@ export default function PublishRoute({ userId }: { userId: string }) {
 
   const vehicle = vehicles.find((v) => v.vehicle_id === vehicleId)
   const maxSeats = vehicle ? Math.max(1, vehicle.seat_count - 1) : 1
+
+  // Estimated fare per seat, mirroring the database formula
+  // (distance / mpg x gas price / seats, $1.00 minimum), with the
+  // 25 mpg default the database uses when a vehicle has none recorded.
+  // Guarded: a cleared seats field reads as 0 and a recorded mpg of 0
+  // would divide by zero, so both fall back instead of producing an
+  // infinite or NaN estimate.
+  const mpg = vehicle && vehicle.mpg != null && vehicle.mpg > 0 ? vehicle.mpg : 25
+  const estimatedFarePerSeat =
+    matched && routeMiles != null && gasPrice != null && vehicle && Number.isInteger(seats) && seats >= 1
+      ? Math.max(1, (routeMiles / mpg) * gasPrice / seats)
+      : null
 
   async function publish(e: FormEvent) {
     e.preventDefault()
@@ -85,6 +103,11 @@ export default function PublishRoute({ userId }: { userId: string }) {
       if (!matched) {
         const from = await geocode(origin)
         const to = await geocode(destination)
+        const route = await getRoute(from, to)
+        setRouteMiles(route?.distanceMiles ?? null)
+        const { data: price } = await supabase.rpc('current_gas_price', { p_region: from.region })
+        const priceNumber = Number(price)
+        setGasPrice(price != null && Number.isFinite(priceNumber) ? priceNumber : null)
         setMatched({ from, to })
         setBusy(false)
         return
@@ -111,6 +134,8 @@ export default function PublishRoute({ userId }: { userId: string }) {
       if (error) throw new Error(error.message)
       setSuccess('Route published! Riders nearby can now find it.')
       setMatched(null)
+      setRouteMiles(null)
+      setGasPrice(null)
       setOrigin('')
       setDestination('')
       loadTrips()
@@ -146,6 +171,15 @@ export default function PublishRoute({ userId }: { userId: string }) {
           </div>
           <div>From: {matched.from.address}</div>
           <div>To: {matched.to.address}</div>
+          {estimatedFarePerSeat != null && gasPrice != null && routeMiles != null && (
+            <div>
+              <strong>Estimated fare: ${estimatedFarePerSeat.toFixed(2)} per seat</strong>{' '}
+              ({routeMiles.toFixed(1)} mi at ${gasPrice.toFixed(2)}/gal — the final fare is set when you publish.)
+            </div>
+          )}
+          {estimatedFarePerSeat == null && (gasPrice == null || routeMiles == null) && (
+            <div>Estimate unavailable — the fare is set when you publish.</div>
+          )}
           <div>If either one is not the place you meant, edit it above and press Publish route again to re-check.</div>
         </Alert>
       )}
@@ -178,11 +212,14 @@ export default function PublishRoute({ userId }: { userId: string }) {
                 <Form.Label>From</Form.Label>
                 <Form.Control
                   required
+                  disabled={busy}
                   placeholder="e.g. 50 Phelan Ave, San Francisco"
                   value={origin}
                   onChange={(e) => {
                     setOrigin(e.target.value)
                     setMatched(null)
+                    setRouteMiles(null)
+                    setGasPrice(null)
                   }}
                 />
               </Col>
@@ -190,11 +227,14 @@ export default function PublishRoute({ userId }: { userId: string }) {
                 <Form.Label>To</Form.Label>
                 <Form.Control
                   required
+                  disabled={busy}
                   placeholder="e.g. 1 Washington Sq, San Jose"
                   value={destination}
                   onChange={(e) => {
                     setDestination(e.target.value)
                     setMatched(null)
+                    setRouteMiles(null)
+                    setGasPrice(null)
                   }}
                 />
               </Col>
