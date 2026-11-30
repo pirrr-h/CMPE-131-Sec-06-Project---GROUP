@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import { Alert, Button, Card, Col, Form, Row } from 'react-bootstrap'
 import { supabase } from '../lib/supabase'
 import { geocode } from '../lib/geocode'
+import { riderPaymentBlocker } from '../lib/paymentSetup'
 import MapView from '../components/MapView'
 
 export default function LetsGo({ userId }: { userId: string }) {
@@ -34,6 +35,11 @@ export default function LetsGo({ userId }: { userId: string }) {
 
       if (departure.getTime() <= Date.now()) {
         throw new Error('Departure time must be in the future.')
+      }
+
+      const paymentBlocker = await riderPaymentBlocker()
+      if (paymentBlocker) {
+        throw new Error(paymentBlocker)
       }
 
       const from = await geocode(origin)
