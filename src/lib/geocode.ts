@@ -54,6 +54,26 @@ function routeKey(from: Place, to: Place): string {
   return `${a}->${b}`
 }
 
+// Pulls the U.S. state code ("CA") out of a Mapbox feature's context
+// list, or null when there is none. Best effort by design: the context
+// arrives as untyped JSON, so any unexpected shape — not an array, an
+// entry without a string id, a short_code that is not exactly
+// "US-" plus two capitals (other countries' codes, territories are
+// fine and simply fall through to the price lookup's own fallback) —
+// yields null instead of throwing and failing the whole address
+// lookup over a field that only steers pricing.
+function usStateOf(context: unknown): string | null {
+  if (!Array.isArray(context)) return null
+  for (const entry of context) {
+    const id = (entry as { id?: unknown } | null)?.id
+    if (typeof id !== 'string' || !id.startsWith('region')) continue
+    const code = (entry as { short_code?: unknown }).short_code
+    const match = typeof code === 'string' ? /^US-([A-Z]{2})$/.exec(code) : null
+    return match ? match[1] : null
+  }
+  return null
+}
+
 // Asks Mapbox for one address and returns its display name,
 // coordinates, and the U.S. state it sits in (from the feature's
 // region context, e.g. "US-CA" -> 'CA'; null when Mapbox reports no
@@ -78,10 +98,7 @@ async function fetchGeocode(query: string): Promise<Place> {
     throw new Error(`Could not find the address "${query}". Check the spelling, or add the city and ZIP code.`)
   }
   const [longitude, latitude] = feature.center as [number, number]
-  const regionEntry = (feature.context as { id: string; short_code?: string }[] | undefined)
-    ?.find((entry) => entry.id.startsWith('region'))
-  const regionCode = regionEntry?.short_code?.replace('US-', '')
-  const region = regionCode && /^[A-Z]{2}$/.test(regionCode) ? regionCode : null
+  const region = usStateOf(feature.context)
   return { address: feature.place_name as string, latitude, longitude, region }
 }
 
