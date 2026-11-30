@@ -24,11 +24,14 @@ interface Trip {
   destination_address: string
 }
 
+// Loads the driver's own trips for the list, leaving cancelled trips out
+// of the view (they stay in the database, just not shown here).
 function fetchTrips(userId: string) {
   return supabase
     .from('trips')
     .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
     .eq('creator_id', userId)
+    .neq('trip_status', 'cancelled')
     .order('departure_time', { ascending: false })
 }
 

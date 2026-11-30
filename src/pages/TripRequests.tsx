@@ -84,14 +84,15 @@ export default function TripRequests({ userId }: { userId: string }) {
     setRequestsByTrip((prev) => ({ ...prev, [tripId]: (data as TripRequestRow[]) ?? [] }))
   }, [])
 
-  // First load: my trips (same select as PublishRoute), then each trip's
-  // requests.
+  // First load: my trips (same select as PublishRoute, cancelled trips
+  // left out of the view), then each trip's requests.
   useEffect(() => {
     let cancelled = false
     supabase
       .from('trips')
       .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
       .eq('creator_id', userId)
+      .neq('trip_status', 'cancelled')
       .order('departure_time', { ascending: false })
       .then(async ({ data, error }) => {
         if (cancelled) return
