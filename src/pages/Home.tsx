@@ -4,8 +4,10 @@ import { Link, useNavigate } from 'react-router-dom'
 import HomeMap, { type HomeMapMarker } from '../components/HomeMap'
 import type { Profile } from '../lib/useProfile'
 import { supabase } from '../lib/supabase'
+import { riderPaymentBlocker } from '../lib/paymentSetup'
 import LiveMap from '../components/LiveMap'
 import LiveUpdates from '../components/LiveUpdates'
+import TripPaymentCard from '../components/TripPaymentCard'
 
 interface HomeProps {
   userId: string
@@ -96,13 +98,21 @@ export default function Home({ userId, profile }: HomeProps) {
   const [success, setSuccess] = useState('')
   const [acceptedTripId, setAcceptedTripId] = useState<string | null>(null)
 
-  // Clears the accepted trip the moment the mode leaves 'rider',
-  // adjusted during render — React's pattern for state that tracks a
-  // changed value — instead of synchronously inside the effect below.
+  // The rider's accepted request on that trip, which is what the
+  // payment card acts on (a hold is placed per request, not per trip).
+  const [acceptedRequestId, setAcceptedRequestId] = useState<string | null>(null)
+
+  // Clears the accepted trip and its request the moment the mode
+  // leaves 'rider', adjusted during render — React's pattern for
+  // state that tracks a changed value — instead of synchronously
+  // inside the effect below.
   const [modeForAcceptedTrip, setModeForAcceptedTrip] = useState(mode)
   if (mode !== modeForAcceptedTrip) {
     setModeForAcceptedTrip(mode)
-    if (mode !== 'rider') setAcceptedTripId(null)
+    if (mode !== 'rider') {
+      setAcceptedTripId(null)
+      setAcceptedRequestId(null)
+    }
   }
 
   const loadRiderMatches = useCallback(async () => {
@@ -225,7 +235,7 @@ export default function Home({ userId, profile }: HomeProps) {
   async function loadAcceptedTrip() {
     const { data, error: acceptedError } = await supabase
       .from('trip_requests')
-      .select('trip_id, request_status')
+      .select('request_id, trip_id, request_status')
       .eq('rider_id', userId)
       .eq('request_status', 'accepted')
       .order('created_at', { ascending: false })
@@ -240,6 +250,7 @@ export default function Home({ userId, profile }: HomeProps) {
     }
 
     setAcceptedTripId(data?.trip_id ?? null)
+    setAcceptedRequestId(data?.request_id ?? null)
   }
 
   void loadAcceptedTrip()
@@ -256,12 +267,14 @@ export default function Home({ userId, profile }: HomeProps) {
       },
       (payload) => {
         const updatedRequest = payload.new as {
+          request_id: string
           trip_id: string
           request_status: string
         }
 
         if (updatedRequest.request_status === 'accepted') {
           setAcceptedTripId(updatedRequest.trip_id)
+          setAcceptedRequestId(updatedRequest.request_id)
         }
       },
     )
@@ -349,6 +362,12 @@ useEffect(() => {
 
     setError('')
     setSuccess('')
+
+    const paymentBlocker = await riderPaymentBlocker()
+    if (paymentBlocker) {
+      setError(paymentBlocker)
+      return
+    }
 
     const { error: requestError } = await supabase
       .from('trip_requests')
@@ -451,6 +470,10 @@ useEffect(() => {
 
       {acceptedTripId && (
         <>
+          {mode === 'rider' && acceptedRequestId && (
+            <TripPaymentCard requestId={acceptedRequestId} viewer="rider" />
+          )}
+
           <LiveMap
             userId={userId}
             tripId={acceptedTripId}
