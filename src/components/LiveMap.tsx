@@ -33,11 +33,17 @@ export default function LiveMap({
     channelKey: 'map',
   })
 
+  // Whether a trip is loaded at all, as a plain boolean: the map is
+  // created once when loading finishes and a trip exists, and the
+  // trip object's identity changes on every realtime update, so the
+  // effect below keys on this flag instead of the trip itself.
+  const hasTrip = trip !== null
+
   useEffect(() => {
     if (
       !token ||
       loading ||
-      !trip ||
+      !hasTrip ||
       !mapContainer.current ||
       map.current
     ) {
@@ -72,34 +78,56 @@ export default function LiveMap({
         )
       })
     } catch (mapException) {
-      setMapError(
+      const message =
         mapException instanceof Error
           ? mapException.message
-          : 'Could not initialize Mapbox.',
-      )
+          : 'Could not initialize Mapbox.'
+      // Deferred to a microtask so the failure is reported after the
+      // effect returns, not synchronously inside it.
+      queueMicrotask(() => setMapError(message))
     }
 
     return () => {
       driverMarker.current?.remove()
+      driverMarker.current = null
       endpointMarkers.current.forEach((marker) => marker.remove())
+      endpointMarkers.current = []
       map.current?.remove()
       map.current = null
       setMapReady(false)
+      setMapError('')
     }
-  }, [loading])
+  }, [loading, hasTrip])
+
+  // The trip's endpoint coordinates as plain numbers (null when there
+  // is no trip or a coordinate is missing): the marker effect below
+  // keys on these, so a realtime trip update that changes anything
+  // else (status, reconfirm flags) does not redraw the markers or
+  // yank the camera back to the route bounds.
+  const originLng = trip ? Number(trip.origin_longitude) : null
+  const originLat = trip ? Number(trip.origin_latitude) : null
+  const destLng = trip ? Number(trip.destination_longitude) : null
+  const destLat = trip ? Number(trip.destination_latitude) : null
 
   useEffect(() => {
-    if (!map.current || !mapReady || !trip) return
+    if (
+      !map.current ||
+      !mapReady ||
+      originLng === null ||
+      originLat === null ||
+      destLng === null ||
+      destLat === null ||
+      !Number.isFinite(originLng) ||
+      !Number.isFinite(originLat) ||
+      !Number.isFinite(destLng) ||
+      !Number.isFinite(destLat)
+    ) {
+      return
+    }
 
-    const origin: [number, number] = [
-      Number(trip.origin_longitude),
-      Number(trip.origin_latitude),
-    ]
+    const origin: [number, number] = [originLng, originLat]
 
-    const destination: [number, number] = [
-      Number(trip.destination_longitude),
-      Number(trip.destination_latitude),
-    ]
+    const destination: [number, number] = [destLng, destLat]
 
     endpointMarkers.current.forEach((marker) => marker.remove())
 
@@ -128,7 +156,7 @@ export default function LiveMap({
       padding: 70,
       duration: 700,
     })
-  }, [trip, mapReady])
+  }, [originLng, originLat, destLng, destLat, mapReady])
 
   useEffect(() => {
     if (!map.current || !mapReady || !driverLocation) return
