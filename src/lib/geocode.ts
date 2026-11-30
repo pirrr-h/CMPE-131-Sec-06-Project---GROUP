@@ -19,6 +19,7 @@ export interface Place {
   address: string
   latitude: number
   longitude: number
+  region: string | null
 }
 
 export interface RouteInfo {
@@ -53,10 +54,14 @@ function routeKey(from: Place, to: Place): string {
   return `${a}->${b}`
 }
 
-// Asks Mapbox for one address and returns its display name and
-// coordinates, rejecting weak partial matches whose relevance score is
-// below the minimum. This is the uncached network call; geocode()
-// below is the cached entry point the rest of the app uses.
+// Asks Mapbox for one address and returns its display name,
+// coordinates, and the U.S. state it sits in (from the feature's
+// region context, e.g. "US-CA" -> 'CA'; null when Mapbox reports no
+// U.S. state), rejecting weak partial matches whose relevance score
+// is below the minimum. The state rides along so a published trip can
+// be priced on its origin region's gas price. This is the uncached
+// network call; geocode() below is the cached entry point the rest of
+// the app uses.
 async function fetchGeocode(query: string): Promise<Place> {
   if (!token) {
     throw new Error('Missing VITE_MAPBOX_TOKEN in .env.local, so addresses cannot be looked up.')
@@ -73,7 +78,11 @@ async function fetchGeocode(query: string): Promise<Place> {
     throw new Error(`Could not find the address "${query}". Check the spelling, or add the city and ZIP code.`)
   }
   const [longitude, latitude] = feature.center as [number, number]
-  return { address: feature.place_name as string, latitude, longitude }
+  const regionEntry = (feature.context as { id: string; short_code?: string }[] | undefined)
+    ?.find((entry) => entry.id.startsWith('region'))
+  const regionCode = regionEntry?.short_code?.replace('US-', '')
+  const region = regionCode && /^[A-Z]{2}$/.test(regionCode) ? regionCode : null
+  return { address: feature.place_name as string, latitude, longitude, region }
 }
 
 // Looks up one address, reusing the session cache: the first call for an
