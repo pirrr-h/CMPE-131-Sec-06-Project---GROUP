@@ -6,6 +6,7 @@ import type { Profile } from '../lib/useProfile'
 import { supabase } from '../lib/supabase'
 import LiveMap from '../components/LiveMap'
 import LiveUpdates from '../components/LiveUpdates'
+import TripPaymentCard from '../components/TripPaymentCard'
 
 interface HomeProps {
   userId: string
@@ -95,6 +96,19 @@ export default function Home({ userId, profile }: HomeProps) {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [acceptedTripId, setAcceptedTripId] = useState<string | null>(null)
+
+  // Clears the accepted trip the moment the mode leaves 'rider',
+  // adjusted during render — React's pattern for state that tracks a
+  // changed value — instead of synchronously inside the effect below.
+  const [modeForAcceptedTrip, setModeForAcceptedTrip] = useState(mode)
+  if (mode !== modeForAcceptedTrip) {
+    setModeForAcceptedTrip(mode)
+    if (mode !== 'rider') setAcceptedTripId(null)
+  }
+
+  // The rider's accepted request on that trip, which is what the
+  // payment card acts on (a hold is placed per request, not per trip).
+  const [acceptedRequestId, setAcceptedRequestId] = useState<string | null>(null)
 
   const loadRiderMatches = useCallback(async () => {
     setLoading(true)
@@ -209,17 +223,14 @@ export default function Home({ userId, profile }: HomeProps) {
   }, [mode, loadRiderMatches, loadRiderMatchesForDriver])
 
   useEffect(() => {
-  if (mode !== 'rider') {
-    setAcceptedTripId(null)
-    return
-  }
+  if (mode !== 'rider') return
 
   let cancelled = false
 
   async function loadAcceptedTrip() {
     const { data, error: acceptedError } = await supabase
       .from('trip_requests')
-      .select('trip_id, request_status')
+      .select('request_id, trip_id, request_status')
       .eq('rider_id', userId)
       .eq('request_status', 'accepted')
       .order('created_at', { ascending: false })
@@ -234,10 +245,9 @@ export default function Home({ userId, profile }: HomeProps) {
     }
 
     setAcceptedTripId(data?.trip_id ?? null)
+    setAcceptedRequestId(data?.request_id ?? null)
   }
 
-  // Intentional: load accepted-trip state when the selected mode changes.
-  // eslint-disable-next-line react-hooks/set-state-in-effect
   void loadAcceptedTrip()
 
   const channel = supabase
@@ -252,12 +262,14 @@ export default function Home({ userId, profile }: HomeProps) {
       },
       (payload) => {
         const updatedRequest = payload.new as {
+          request_id: string
           trip_id: string
           request_status: string
         }
 
         if (updatedRequest.request_status === 'accepted') {
           setAcceptedTripId(updatedRequest.trip_id)
+          setAcceptedRequestId(updatedRequest.request_id)
         }
       },
     )
@@ -294,6 +306,8 @@ useEffect(() => {
         await supabase.rpc('list_trip_requests', {
           p_trip_id: trip.trip_id,
         })
+
+      if (cancelled) return
 
       if (requestsError) {
         setError(requestsError.message)
@@ -445,6 +459,10 @@ useEffect(() => {
 
       {acceptedTripId && (
         <>
+          {acceptedRequestId && (
+            <TripPaymentCard requestId={acceptedRequestId} viewer="rider" />
+          )}
+
           <LiveMap
             userId={userId}
             tripId={acceptedTripId}
