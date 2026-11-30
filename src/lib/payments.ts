@@ -69,15 +69,16 @@ export function capturePayment(paymentId: string) {
 }
 
 // Reads the app_settings flag that decides whether payment holds are
-// collected at all (app_settings stores flags as the text 'true'). Any
-// read problem answers false, preserving the no-payment flow — but the
-// problem is logged, so a flag that never turns on is diagnosable
-// instead of silent.
+// collected at all (app_settings stores flags as the text 'true' in its
+// value column, keyed by its key column — the column names are literally
+// 'key' and 'value'). Any read problem answers false, preserving the
+// no-payment flow — but the problem is logged, so a flag that never
+// turns on is diagnosable instead of silent.
 export async function paymentHoldRequired(): Promise<boolean> {
   const { data, error } = await supabase
     .from('app_settings')
-    .select('setting_value')
-    .eq('setting_key', 'require_payment_hold')
+    .select('value')
+    .eq('key', 'require_payment_hold')
     .maybeSingle()
   if (error) {
     console.error('require_payment_hold read failed:', error.message)
@@ -87,5 +88,5 @@ export async function paymentHoldRequired(): Promise<boolean> {
     console.warn('require_payment_hold setting is missing or unreadable.')
     return false
   }
-  return (data as { setting_value?: string }).setting_value === 'true'
+  return (data as { value?: string }).value === 'true'
 }
