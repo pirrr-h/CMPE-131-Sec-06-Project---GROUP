@@ -4,6 +4,8 @@ import { Link, useNavigate } from 'react-router-dom'
 import HomeMap, { type HomeMapMarker } from '../components/HomeMap'
 import type { Profile } from '../lib/useProfile'
 import { supabase } from '../lib/supabase'
+import LiveMap from '../components/LiveMap'
+import LiveUpdates from '../components/LiveUpdates'
 
 interface HomeProps {
   userId: string
@@ -92,6 +94,7 @@ export default function Home({ userId, profile }: HomeProps) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
+  const [acceptedTripId, setAcceptedTripId] = useState<string | null>(null)
 
   const loadRiderMatches = useCallback(async () => {
     setLoading(true)
@@ -205,6 +208,136 @@ export default function Home({ userId, profile }: HomeProps) {
     if (mode === 'driver') void loadRiderMatchesForDriver()
   }, [mode, loadRiderMatches, loadRiderMatchesForDriver])
 
+  useEffect(() => {
+  if (mode !== 'rider') {
+    setAcceptedTripId(null)
+    return
+  }
+
+  let cancelled = false
+
+  async function loadAcceptedTrip() {
+    const { data, error: acceptedError } = await supabase
+      .from('trip_requests')
+      .select('trip_id, request_status')
+      .eq('rider_id', userId)
+      .eq('request_status', 'accepted')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+
+    if (cancelled) return
+
+    if (acceptedError) {
+      setError(acceptedError.message)
+      return
+    }
+
+    setAcceptedTripId(data?.trip_id ?? null)
+  }
+
+  // Intentional: load accepted-trip state when the selected mode changes.
+  // eslint-disable-next-line react-hooks/set-state-in-effect
+  void loadAcceptedTrip()
+
+  const channel = supabase
+    .channel(`accepted-trip-${userId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'trip_requests',
+        filter: `rider_id=eq.${userId}`,
+      },
+      (payload) => {
+        const updatedRequest = payload.new as {
+          trip_id: string
+          request_status: string
+        }
+
+        if (updatedRequest.request_status === 'accepted') {
+          setAcceptedTripId(updatedRequest.trip_id)
+        }
+      },
+    )
+    .subscribe()
+
+    return () => {
+      cancelled = true
+      supabase.removeChannel(channel)
+    }
+  }, [userId, mode])
+
+
+useEffect(() => {
+  if (mode !== 'driver') return
+
+  let cancelled = false
+
+  async function loadDriverAcceptedTrip() {
+    const { data: trips, error: tripsError } = await supabase
+      .from('trips')
+      .select('trip_id')
+      .eq('creator_id', userId)
+      .eq('trip_status', 'posted')
+
+    if (cancelled) return
+
+    if (tripsError) {
+      setError(tripsError.message)
+      return
+    }
+
+    for (const trip of trips ?? []) {
+      const { data: requests, error: requestsError } =
+        await supabase.rpc('list_trip_requests', {
+          p_trip_id: trip.trip_id,
+        })
+
+      if (requestsError) {
+        setError(requestsError.message)
+        return
+      }
+
+      const acceptedRider = (requests ?? []).some(
+        (request: { request_status: string }) =>
+          request.request_status === 'accepted',
+      )
+
+      if (acceptedRider) {
+        setAcceptedTripId(trip.trip_id)
+        return
+      }
+    }
+
+    setAcceptedTripId(null)
+  }
+
+  void loadDriverAcceptedTrip()
+
+  const channel = supabase
+    .channel(`driver-accepted-trip-${userId}`)
+    .on(
+      'postgres_changes',
+      {
+        event: 'UPDATE',
+        schema: 'public',
+        table: 'trip_requests',
+      },
+      () => {
+        void loadDriverAcceptedTrip()
+      },
+    )
+    .subscribe()
+
+  return () => {
+    cancelled = true
+    supabase.removeChannel(channel)
+  }
+  }, [userId, mode])
+
+
   async function requestRide(match: DriverMatch) {
     if (!route) return
 
@@ -309,6 +442,22 @@ export default function Home({ userId, profile }: HomeProps) {
 
       {error && <Alert variant="danger" className="mt-3">{error}</Alert>}
       {success && <Alert variant="success" className="mt-3">{success}</Alert>}
+
+      {acceptedTripId && (
+        <>
+          <LiveMap
+            userId={userId}
+            tripId={acceptedTripId}
+          />
+
+          <LiveUpdates
+            userId={userId}
+            tripId={acceptedTripId}
+          />
+        </>
+      )}
+      
+
 
       {loading ? (
         <p className="mt-4">
