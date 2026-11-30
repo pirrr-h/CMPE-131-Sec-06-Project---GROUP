@@ -1,6 +1,6 @@
-// TripRequests — the driver's incoming-requests page.
+// TripRequests — the requests page, both directions.
 //
-// What this page does:
+// Driver side (the original page):
 //   Lists every trip the signed-in driver has published, and under each
 //   trip the seat requests riders have sent for it. Pending requests get
 //   Accept / Decline buttons; everything else is shown as a status badge.
@@ -16,6 +16,16 @@
 //       enforces the trip's seat capacity, so over-accepting is refused
 //       by the database, not by this page.
 //   The trips themselves are read with the same query PublishRoute uses.
+//
+// Rider side ("Requests I sent"):
+//   The signed-in rider's own requests, from list_my_requests() —
+//   route and driver labels (area strings until a request is
+//   accepted, exact addresses after), status, fare. Per row:
+//     - a pending or accepted request on a still-posted trip gets a
+//       Cancel button (cancel_request, with a reason — required for
+//       accepted requests; the database applies the refund policy
+//       and frees the seat);
+//     - an accepted request also mounts its TripPaymentCard.
 
 import { useCallback, useEffect, useState } from 'react'
 import { Alert, Badge, Button, Card, ListGroup, Spinner } from 'react-bootstrap'
@@ -51,6 +61,25 @@ interface TripRequestRow {
   created_at: string
 }
 
+// One row of list_my_requests() (the fields this page shows). Labels
+// are area strings until the request is accepted, then exact addresses.
+interface MyRequestRow {
+  request_id: string
+  trip_id: string
+  request_status: string
+  trip_status: string
+  seat_requested: number
+  fare_amount: number | string | null
+  departure_time: string
+  driver_name: string | null
+  driver_rating: number | string | null
+  vehicle_make: string | null
+  vehicle_model: string | null
+  origin_label: string | null
+  destination_label: string | null
+  cancel_reason: string | null
+}
+
 // Badge colour per request status, matching the trip-status colours used
 // elsewhere in the app.
 function statusVariant(status: string): string {
@@ -72,6 +101,21 @@ export default function TripRequests({ userId }: { userId: string }) {
   const [error, setError] = useState('')
   // The request_id currently being accepted/declined, so only its buttons spin.
   const [busyId, setBusyId] = useState<string | null>(null)
+  // The signed-in rider's own requests (the "Requests I sent" section).
+  const [myRequests, setMyRequests] = useState<MyRequestRow[]>([])
+  // The request_id currently being answered/cancelled on the rider side.
+  const [myBusyId, setMyBusyId] = useState<string | null>(null)
+
+  // loadMyRequests: (re)fetches the signed-in rider's own requests for
+  // the "Requests I sent" section.
+  const loadMyRequests = useCallback(async () => {
+    const { data, error } = await supabase.rpc('list_my_requests')
+    if (error) {
+      setError(error.message)
+      return
+    }
+    setMyRequests((data as MyRequestRow[]) ?? [])
+  }, [])
 
   // loadRequests: (re)fetches the request list for one trip. Called on
   // first load for every trip, and again for a single trip after an
@@ -105,10 +149,11 @@ export default function TripRequests({ userId }: { userId: string }) {
         const list = (data as Trip[]) ?? []
         setTrips(list)
         await Promise.all(list.map((t) => loadRequests(t.trip_id)))
+        await loadMyRequests()
         if (!cancelled) setLoading(false)
       })
     return () => { cancelled = true }
-  }, [userId, loadRequests])
+  }, [userId, loadRequests, loadMyRequests])
 
   // respond: the Accept / Decline buttons. Calls respond_to_request with
   // the driver's session (the function checks the caller owns the trip),
@@ -125,6 +170,34 @@ export default function TripRequests({ userId }: { userId: string }) {
     setBusyId(null)
   }
 
+  // cancelMine: the Cancel button on one of the rider's own requests.
+  // Asks for a reason first (the database requires one for an accepted
+  // request), then calls cancel_request — it frees the seat and queues
+  // the refund-policy release job for any held payment, so a paid hold
+  // comes back through the drainer at the policy percent.
+  async function cancelMine(req: MyRequestRow) {
+    const reason = window.prompt('Reason for cancelling this request (the driver will see it):', '')
+    if (reason === null) return
+    if (req.request_status === 'accepted' && reason.trim() === '') {
+      setError('A reason is required to cancel an accepted request.')
+      return
+    }
+    setError('')
+    setMyBusyId(req.request_id)
+    try {
+      const { error } = await supabase.rpc('cancel_request', {
+        p_request_id: req.request_id,
+        p_reason: reason.trim() === '' ? null : reason.trim(),
+      })
+      if (error) setError(error.message)
+      else await loadMyRequests()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel the request.')
+    } finally {
+      setMyBusyId(null)
+    }
+  }
+
   if (loading) {
     return (
       <p className="mt-4">
@@ -133,11 +206,13 @@ export default function TripRequests({ userId }: { userId: string }) {
     )
   }
 
-  if (trips.length === 0) {
+  if (trips.length === 0 && myRequests.length === 0) {
     return (
       <Alert variant="info" className="mt-4">
-        You have not published any routes yet, so there are no requests to show.{' '}
-        <Link to="/publish">Publish a route first</Link>.
+        Nothing to show yet — you have not published any routes, and you
+        have not sent any ride requests.{' '}
+        <Link to="/publish">Publish a route</Link> or{' '}
+        <Link to="/lets-go">request a ride</Link> first.
       </Alert>
     )
   }
@@ -212,6 +287,60 @@ export default function TripRequests({ userId }: { userId: string }) {
           </Card>
         )
       })}
+
+      {myRequests.length > 0 && (
+        <>
+          <h3 className="mt-4">Requests I sent</h3>
+          <Card className="mb-3">
+            <ListGroup variant="flush">
+              {myRequests.map((r) => (
+                <ListGroup.Item
+                  key={r.request_id}
+                  className="d-flex justify-content-between align-items-center"
+                >
+                  <div>
+                    <strong>{r.origin_label ?? 'Origin'}</strong> →{' '}
+                    <strong>{r.destination_label ?? 'Destination'}</strong>
+                    <div style={{ fontSize: '0.9em' }}>
+                      Driver {r.driver_name ?? '—'}
+                      {r.driver_rating != null &&
+                        <> · ★ {Number(r.driver_rating).toFixed(1)}</>}
+                      {r.vehicle_make &&
+                        <> · {r.vehicle_make} {r.vehicle_model}</>}
+                    </div>
+                    <div style={{ fontSize: '0.9em' }}>
+                      Departs {new Date(r.departure_time).toLocaleString()} ·{' '}
+                      {r.seat_requested} seat(s)
+                      {r.fare_amount != null &&
+                        <> · fare ${Number(r.fare_amount).toFixed(2)}</>}
+                    </div>
+                    <div>
+                      <Badge bg={statusVariant(r.request_status)}>
+                        {r.request_status}
+                      </Badge>
+                    </div>
+                    {r.request_status === 'accepted' && (
+                      <TripPaymentCard requestId={r.request_id} viewer="rider" />
+                    )}
+                  </div>
+                  {(r.request_status === 'pending' ||
+                    r.request_status === 'accepted') &&
+                    r.trip_status === 'posted' && (
+                      <Button
+                        size="sm"
+                        variant="outline-danger"
+                        disabled={myBusyId === r.request_id}
+                        onClick={() => cancelMine(r)}
+                      >
+                        {myBusyId === r.request_id ? 'Working…' : 'Cancel request'}
+                      </Button>
+                    )}
+                </ListGroup.Item>
+              ))}
+            </ListGroup>
+          </Card>
+        </>
+      )}
     </>
   )
 }
