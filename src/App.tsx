@@ -83,7 +83,7 @@ export default function App() {
         <Routes>
           <Route path="/verify" element={<Navigate to="/" replace />} />
           <Route path="/" element={<Home userId={userId} profile={profile} />} />
-          <Route path="/payments" element={<PaymentSetup userId={userId} />} />
+          <Route path="/payments" element={<PaymentSetup userId={userId} profile={profile} />} />
           {canRide && <Route path="/lets-go" element={<LetsGo userId={userId} />} />}
           {canDrive ? (
             <>
