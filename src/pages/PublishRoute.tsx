@@ -152,7 +152,7 @@ export default function PublishRoute({ userId }: { userId: string }) {
   }
 
   async function cancelTrip(tripId: string) {
-    const { error } = await supabase.from('trips').update({ trip_status: 'cancelled' }).eq('trip_id', tripId)
+    const { error } = await supabase.rpc('cancel_trip', { p_trip_id: tripId, p_reason: null })
     if (error) setError(error.message)
     else loadTrips()
   }
