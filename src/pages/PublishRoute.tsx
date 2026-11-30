@@ -6,6 +6,7 @@ import { Link } from 'react-router-dom'
 import { geocode, getRoute } from '../lib/geocode'
 import type { Place } from '../lib/geocode'
 import { supabase } from '../lib/supabase'
+import { driverPayoutBlocker } from '../lib/paymentSetup'
 
 
 interface Vehicle {
@@ -100,6 +101,11 @@ export default function PublishRoute({ userId }: { userId: string }) {
     }
     setBusy(true)
     try {
+      const payoutBlocker = await driverPayoutBlocker()
+      if (payoutBlocker) {
+        setError(payoutBlocker)
+        return
+      }
       if (!matched) {
         const from = await geocode(origin)
         const to = await geocode(destination)
@@ -109,7 +115,6 @@ export default function PublishRoute({ userId }: { userId: string }) {
         const priceNumber = Number(price)
         setGasPrice(price != null && Number.isFinite(priceNumber) ? priceNumber : null)
         setMatched({ from, to })
-        setBusy(false)
         return
       }
       const from = matched.from
@@ -141,8 +146,9 @@ export default function PublishRoute({ userId }: { userId: string }) {
       loadTrips()
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Something went wrong.')
+    } finally {
+      setBusy(false)
     }
-    setBusy(false)
   }
 
   async function cancelTrip(tripId: string) {
