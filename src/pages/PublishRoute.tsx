@@ -100,6 +100,7 @@ export default function PublishRoute({ userId }: { userId: string }) {
         origin_address: from.address,
         origin_latitude: from.latitude,
         origin_longitude: from.longitude,
+        origin_region: from.region,
         destination_address: to.address,
         destination_latitude: to.latitude,
         destination_longitude: to.longitude,
