@@ -48,16 +48,24 @@ export function useLiveUpdates({
   const [driverLocation, setDriverLocation] =
     useState<DriverLocation | null>(null)
   const [notifications, setNotifications] = useState<LiveNotification[]>([])
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(tripId !== null)
   const [error, setError] = useState('')
 
+  // Resets the per-trip state the moment a different trip is picked
+  // (or the trip is cleared), adjusted during render — React's
+  // pattern for state that tracks a changed input — instead of
+  // synchronously inside the effect below.
+  const [trackedTripId, setTrackedTripId] = useState(tripId)
+  if (tripId !== trackedTripId) {
+    setTrackedTripId(tripId)
+    setTrip(null)
+    setDriverLocation(null)
+    setError('')
+    setLoading(tripId !== null)
+  }
+
   useEffect(() => {
-    if (!tripId) {
-      setTrip(null)
-      setDriverLocation(null)
-      setLoading(false)
-      return
-    }
+    if (!tripId) return
 
     let cancelled = false
 
