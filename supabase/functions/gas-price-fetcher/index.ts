@@ -73,7 +73,7 @@ function json(body: unknown, status = 200) {
 // array, or a non-numeric value throws, and the caller stores nothing.
 async function fetchLatestPrice() {
   const url =
-    `https://api.eia.gov/v2/seriesid/${EIA_SERIES_ID}/data/` +
+    `https://api.eia.gov/v2/seriesid/${EIA_SERIES_ID}` +
     `?api_key=${encodeURIComponent(EIA_API_KEY)}` +
     `&frequency=weekly&data[0]=value` +
     `&sort[0][column]=period&sort[0][direction]=desc&length=1`;
