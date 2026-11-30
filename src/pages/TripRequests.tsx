@@ -21,6 +21,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Alert, Badge, Button, Card, ListGroup, Spinner } from 'react-bootstrap'
 import { Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
+import TripPaymentCard from '../components/TripPaymentCard'
 
 interface Trip {
   trip_id: string
@@ -84,8 +85,8 @@ export default function TripRequests({ userId }: { userId: string }) {
     setRequestsByTrip((prev) => ({ ...prev, [tripId]: (data as TripRequestRow[]) ?? [] }))
   }, [])
 
-  // First load: my trips (same select as PublishRoute, cancelled trips
-  // left out of the view), then each trip's requests.
+  // First load: my trips (same select as PublishRoute), then each trip's
+  // requests.
   useEffect(() => {
     let cancelled = false
     supabase
@@ -180,6 +181,9 @@ export default function TripRequests({ userId }: { userId: string }) {
                         {r.rider_reconfirmed && <Badge bg="info">reconfirmed</Badge>}{' '}
                         {r.rider_at_pickup && <Badge bg="primary">at pickup</Badge>}
                       </div>
+                      {r.request_status === 'accepted' && (
+                        <TripPaymentCard requestId={r.request_id} viewer="driver" />
+                      )}
                     </div>
                     {r.request_status === 'pending' && trip.trip_status === 'posted' && (
                       <div className="d-flex gap-2">
