@@ -3,12 +3,12 @@
 // Handles the three money actions for a ride request: placing a hold on
 // the rider's saved card, capturing the hold and paying the driver when
 // the trip completes, and releasing or refunding when it cancels.
-// Payment amounts and identities are always read from Postgres, never
-// trusted from client input.
+// Payment amounts, identities, and the refund percent are always read
+// from Postgres, never trusted from client input.
 //
 // Actions: { action: "hold", requestId, paymentMethodId }
 //          { action: "capture", paymentId }
-//          { action: "release", paymentId, refundPercent? }
+//          { action: "release", paymentId }
 //
 // Requires the Poolr-Payment-Alignment-Patch.sql on the database
 // (unique index on payments.request_id, enum values, widened guard map).
@@ -550,17 +550,37 @@ async function settlePartialOrNone(payment: PaymentRow, refundPercent: number) {
   return { paymentId: payment.payment_id, status: settledStatus, refundPercent, transferId: transfer.id };
 }
 
-// Frees the rider's money when a trip or request cancels: cancels the
-// hold when it was never captured, or refunds it when it was. A
-// refundPercent below 100 (the database's distance-based cancellation
-// policy: 0 for an in-progress trip, otherwise 100 minus the percent of
-// the total distance the driver had covered) settles through
-// settlePartialOrNone instead.
-async function releasePayment(userId: string, paymentId: string, refundPercent = 100) {
-  if (!paymentId) throw new Error("paymentId is required.");
+// Reads the refund percent the database stamped for this payment's
+// cancellation, from its latest release job, instead of trusting the
+// caller: a rider cancelling gets the distance-based policy percent
+// and a driver cancelling gets 100. A missing job means the cancel
+// never went through the database, so the release is refused.
+async function getStampedRefundPercent(paymentId: string): Promise<number> {
+  const { data: job, error } = await admin
+    .from("payment_jobs")
+    .select("refund_percent")
+    .eq("payment_id", paymentId)
+    .eq("action", "release")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw new Error(`Could not read the stamped refund percent: ${error.message}`);
+  if (!job) throw new Error("No release job found for this payment. Cancel through the app first.");
+  const refundPercent = Number(job.refund_percent ?? 100);
   if (!Number.isInteger(refundPercent) || refundPercent < 0 || refundPercent > 100) {
-    throw new Error("refundPercent must be a whole number between 0 and 100.");
+    throw new Error("The stamped refund percent is not a whole number between 0 and 100.");
   }
+  return refundPercent;
+}
+
+// Frees the rider's money when a trip or request cancels: cancels the
+// hold when it was never captured, or refunds it when it was. The
+// refund percent comes from the release job the database stamped at
+// cancel time (0 for an in-progress trip, otherwise 100 minus the
+// percent of the total distance the driver had covered); a percent
+// below 100 settles through settlePartialOrNone instead.
+async function releasePayment(userId: string, paymentId: string) {
+  if (!paymentId) throw new Error("paymentId is required.");
   const payment = await getPayment(paymentId);
 
   const { data: trip, error: tripError } = await admin
@@ -593,6 +613,9 @@ async function releasePayment(userId: string, paymentId: string, refundPercent =
 
   // Policy settlement: anything below a full refund goes through the
   // capture-first path (partial refund + driver share, or no refund).
+  // The percent is the one the database stamped at cancel time, read
+  // here so a caller can never choose the split.
+  const refundPercent = await getStampedRefundPercent(paymentId);
   if (refundPercent < 100) return settlePartialOrNone(payment, refundPercent);
 
   // Track whether money was actually captured. A cancelled
@@ -666,11 +689,7 @@ Deno.serve(async (req: Request) => {
     } else if (action === "capture") {
       result = await capturePayment(caller.id, body.paymentId);
     } else if (action === "release") {
-      result = await releasePayment(
-        caller.id,
-        body.paymentId,
-        body.refundPercent == null ? 100 : Number(body.refundPercent),
-      );
+      result = await releasePayment(caller.id, body.paymentId);
     } else {
       return fail("Unsupported action. Use hold, capture, or release.");
     }
