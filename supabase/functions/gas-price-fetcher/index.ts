@@ -40,11 +40,15 @@ const EIA_API_KEY = Deno.env.get("EIA_API_KEY")!;
 const GAS_PRICE_SECRET = Deno.env.get("GAS_PRICE_SECRET")!;
 
 // The EIA series this function reads: California Regular All
-// Formulations retail gasoline, dollars per gallon, weekly. The v1
-// series id resolves under the v2 /seriesid/ route, so no facet
-// discovery is needed. Poolr is a San Jose project, so California is
-// the region fares are priced on; the gas_prices table is keyed by
-// region, so this row is stored as region 'CA'.
+// Formulations retail gasoline, dollars per gallon, weekly. It is
+// read through the native v2 route (petroleum/pri/gnd) with the
+// series as a facet: the v1-style series id does NOT resolve under
+// the v2 /seriesid/ route (EIA answers 404 "Series ID is not
+// valid" — verified live 2026-11-29), while the native route
+// returns the series under its usual id. Poolr is a San Jose
+// project, so California is the region fares are priced on; the
+// gas_prices table is keyed by region, so this row is stored as
+// region 'CA'.
 const EIA_SERIES_ID = "EMM_EPMR_PTE_SCA_DPG";
 const REGION = "CA";
 
@@ -73,9 +77,10 @@ function json(body: unknown, status = 200) {
 // array, or a non-numeric value throws, and the caller stores nothing.
 async function fetchLatestPrice() {
   const url =
-    `https://api.eia.gov/v2/seriesid/${EIA_SERIES_ID}` +
+    `https://api.eia.gov/v2/petroleum/pri/gnd/data/` +
     `?api_key=${encodeURIComponent(EIA_API_KEY)}` +
     `&frequency=weekly&data[0]=value` +
+    `&facets[series][]=${EIA_SERIES_ID}` +
     `&sort[0][column]=period&sort[0][direction]=desc&length=1`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`EIA API answered ${res.status}.`);
