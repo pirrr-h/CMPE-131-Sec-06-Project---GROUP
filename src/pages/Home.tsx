@@ -1653,10 +1653,18 @@ function PublishTripSection({ userId, onPublished, onPreviewRoute }: { userId: s
     }
     setBusy(true)
     try {
-      const payoutBlocker = await driverPayoutBlocker()
+      /*const payoutBlocker = await driverPayoutBlocker()
       if (payoutBlocker) {
         setError(payoutBlocker)
         return
+      }*/
+      if (!import.meta.env.DEV) {
+        const payoutBlocker = await driverPayoutBlocker()
+
+        if (payoutBlocker) {
+          setError(payoutBlocker)
+          return
+        }
       }
       if (!matched) {
         const from = await geocode(origin)
