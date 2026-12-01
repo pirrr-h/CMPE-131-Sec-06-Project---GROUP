@@ -120,6 +120,27 @@ export default function Home({ userId, profile }: HomeProps) {
   const [driverMatches, setDriverMatches] = useState<DriverMatch[]>([])
   const [riderMatches, setRiderMatches] = useState<RiderMatch[]>([])
   const [requestedTripIds, setRequestedTripIds] = useState<string[]>([])
+  // This rider's open (pending/accepted) request per trip, keyed by
+  // trip id — the match card's Cancel request button needs the
+  // request id and its status (a reason is mandatory for accepted).
+  const [openRequestByTrip, setOpenRequestByTrip] = useState<
+    Record<string, { request_id: string; request_status: string }>
+  >({})
+  // The trip whose request cancellation is currently running, so
+  // its Cancel button shows the busy label and cannot double-fire.
+  const [cancellingTripId, setCancellingTripId] = useState<string | null>(null)
+  // Synchronous guard for cancellations in flight, keyed by trip
+  // id: the busy state above only takes effect after a re-render,
+  // so without this a rapid double-click could open two prompts
+  // before the button disables.
+  const cancellingRef = useRef<Set<string>>(new Set())
+  // This rider's finished requests per trip (cancelled/declined),
+  // keyed by trip id with the end status as the value. The database
+  // allows only one request row per rider per trip ever, so a
+  // finished request still blocks a new one — the card shows its
+  // end state ("Request cancelled") instead of offering Request
+  // ride again.
+  const [closedRequestByTrip, setClosedRequestByTrip] = useState<Record<string, string>>({})
   // The trip whose ride request is currently being sent (payment
   // check + insert), so its button disables for the whole call —
   // the payment check is a network round trip, and without this a
@@ -239,16 +260,42 @@ export default function Home({ userId, profile }: HomeProps) {
     setRoute(currentRoute)
 
     // Seed the already-requested set from the database, so a trip
-    // this rider requested in an earlier visit shows "Request sent"
-    // instead of a live Request button (the insert would only bounce
+    // this rider requested in an earlier visit shows its real state
+    // instead of a live Request button: an open request shows
+    // "Request sent" (with its Cancel button), and a finished one
+    // shows its end state — the database allows only one request
+    // row per rider per trip ever, so a cancelled or declined
+    // request still blocks a new one (the insert would only bounce
     // off the duplicate-request rule).
-    const { data: existing } = await supabase
+    const { data: existing, error: existingError } = await supabase
       .from('trip_requests')
-      .select('trip_id')
+      .select('trip_id, request_id, request_status')
       .eq('rider_id', userId)
-      .in('request_status', ['pending', 'accepted'])
     if (seq !== loadSeq.current) return
-    setRequestedTripIds(((existing as { trip_id: string }[]) ?? []).map((r) => r.trip_id))
+    if (existingError) {
+      // A failed read must not be treated as "no requests": the
+      // state maps keep whatever they already hold instead of
+      // being overwritten with empty state.
+      setError(`Could not load your existing requests: ${existingError.message}`)
+      setLoading(false)
+      return
+    }
+    const existingRows = (existing as { trip_id: string; request_id: string; request_status: string }[]) ?? []
+    setRequestedTripIds(existingRows.map((r) => r.trip_id))
+    setOpenRequestByTrip(
+      Object.fromEntries(
+        existingRows
+          .filter((r) => r.request_status === 'pending' || r.request_status === 'accepted')
+          .map((r) => [r.trip_id, { request_id: r.request_id, request_status: r.request_status }]),
+      ),
+    )
+    setClosedRequestByTrip(
+      Object.fromEntries(
+        existingRows
+          .filter((r) => r.request_status !== 'pending' && r.request_status !== 'accepted')
+          .map((r) => [r.trip_id, r.request_status]),
+      ),
+    )
 
     const { data, error: matchError } = await supabase.rpc(
       'find_drivers_for_route',
@@ -572,6 +619,61 @@ useEffect(() => {
 
 
 
+  // refreshRequestState: re-reads this rider's one request row for
+  // a trip (the rider/trip pair is unique, so at most one row ever
+  // exists) and syncs the match-card state maps to what the
+  // database actually holds. Used when an action fails because the
+  // request changed outside this page — the driver accepted or
+  // declined it, or it was cancelled on the Requests page. Returns
+  // the row itself, null when no row exists, or undefined when
+  // the re-read itself failed (state then stays as it was).
+  async function refreshRequestState(
+    tripId: string,
+  ): Promise<{ request_id: string; request_status: string } | null | undefined> {
+    const { data, error: refreshError } = await supabase
+      .from('trip_requests')
+      .select('request_id, request_status')
+      .eq('trip_id', tripId)
+      .eq('rider_id', userId)
+      .maybeSingle()
+    if (refreshError) return undefined
+    if (!data) {
+      setOpenRequestByTrip((current) => {
+        const next = { ...current }
+        delete next[tripId]
+        return next
+      })
+      setClosedRequestByTrip((current) => {
+        const next = { ...current }
+        delete next[tripId]
+        return next
+      })
+      setRequestedTripIds((current) => current.filter((id) => id !== tripId))
+      return null
+    }
+    const row = data as { request_id: string; request_status: string }
+    if (row.request_status === 'pending' || row.request_status === 'accepted') {
+      setOpenRequestByTrip((current) => ({
+        ...current,
+        [tripId]: { request_id: row.request_id, request_status: row.request_status },
+      }))
+      setClosedRequestByTrip((current) => {
+        const next = { ...current }
+        delete next[tripId]
+        return next
+      })
+    } else {
+      setClosedRequestByTrip((current) => ({ ...current, [tripId]: row.request_status }))
+      setOpenRequestByTrip((current) => {
+        const next = { ...current }
+        delete next[tripId]
+        return next
+      })
+    }
+    setRequestedTripIds((current) => (current.includes(tripId) ? current : [...current, tripId]))
+    return row
+  }
+
   async function requestRide(match: DriverMatch) {
     if (!route) return
 
@@ -586,7 +688,7 @@ useEffect(() => {
         return
       }
 
-      const { error: requestError } = await supabase
+      const { data: inserted, error: requestError } = await supabase
         .from('trip_requests')
         .insert({
           trip_id: match.trip_id,
@@ -597,6 +699,7 @@ useEffect(() => {
           pick_up_longitude: route.origin_longitude,
           request_status: 'pending',
         })
+        .select('request_id')
 
       if (requestError) {
         // The database allows only one open request per rider per
@@ -605,20 +708,154 @@ useEffect(() => {
         // forgotten the earlier request — lands here. Show it as
         // what it is instead of the raw constraint error.
         if ((requestError as { code?: string }).code === '23505') {
-          setRequestedTripIds((current) => [...current, match.trip_id])
-          setError('You already have an open request for this trip.')
+          // One request row per rider per trip, ever — mirror what
+          // the database actually holds for the pair and word the
+          // message for that state: an open request is a duplicate
+          // click; a finished one means this trip cannot be
+          // requested again.
+          const row = await refreshRequestState(match.trip_id)
+          if (row === undefined) {
+            setError('Could not check your existing request for this trip.')
+          } else if (row === null) {
+            // No request row exists for this pair, so the
+            // violation came from something else — show the
+            // database's own message instead of a wrong claim.
+            setError(requestError.message)
+          } else if (row.request_status === 'pending' || row.request_status === 'accepted') {
+            setError('You already have an open request for this trip.')
+          } else {
+            setError('You already requested this trip — each trip can be requested only once.')
+          }
           return
         }
         setError(requestError.message)
         return
       }
 
-      setRequestedTripIds((current) => [...current, match.trip_id])
+      setRequestedTripIds((current) => (current.includes(match.trip_id) ? current : [...current, match.trip_id]))
+      const insertedRow = (inserted as { request_id: string }[] | null)?.[0]
+      if (insertedRow) {
+        setOpenRequestByTrip((current) => ({
+          ...current,
+          [match.trip_id]: { request_id: insertedRow.request_id, request_status: 'pending' },
+        }))
+      } else {
+        // The insert landed but returned no row to take the id
+        // from — re-read it so the Cancel button still appears.
+        const row = await refreshRequestState(match.trip_id)
+        if (row === undefined || row === null) {
+          setError('Your request was submitted, but its current status could not be loaded. Refresh the page to manage it.')
+          return
+        }
+      }
       setSuccess('Ride request sent to the driver.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not send the ride request.')
     } finally {
       setRequestingId(null)
+    }
+  }
+
+  // cancelRideRequest: the Cancel request button on a driver match
+  // card for a trip this rider already requested. Mirrors the
+  // Requests page: a reason is prompted (mandatory for an accepted
+  // request, capped at 200 characters), then cancel_request frees
+  // the seat and queues the refund-policy release for any held
+  // payment. On success the card shows "Request cancelled" — the
+  // cancelled row still occupies the rider/trip pair, so the trip
+  // cannot be requested again. Match cards only list posted
+  // trips, so the posted-only cancel rule holds here just as it
+  // does on the Requests page.
+  async function cancelRideRequest(match: DriverMatch) {
+    const open = openRequestByTrip[match.trip_id]
+    if (!open) return
+    // Synchronous double-click guard: the busy state only disables
+    // the button after a re-render, and this handler awaits (a
+    // re-read, then the prompt) before reaching it — the ref is
+    // set before the first await and released in the finally.
+    if (cancellingRef.current.has(match.trip_id)) return
+    cancellingRef.current.add(match.trip_id)
+
+    try {
+      // Re-read the request before prompting: it may have changed
+      // since the page loaded (the driver accepted or declined
+      // it, or it was cancelled elsewhere). The cancellation uses
+      // the fresh row's id and status, not the cached ones. A
+      // failed re-read falls back to the cached row — and then a
+      // reason is required anyway, since the current status is
+      // unverified (a now-accepted request would reject a
+      // reason-less cancel and force a retry).
+      const freshRow = await refreshRequestState(match.trip_id)
+      if (
+        freshRow === null ||
+        (freshRow !== undefined && freshRow.request_status !== 'pending' && freshRow.request_status !== 'accepted')
+      ) {
+        setError('That request is no longer open.')
+        return
+      }
+      const requestId = freshRow === undefined ? open.request_id : freshRow.request_id
+      const currentStatus = freshRow === undefined ? open.request_status : freshRow.request_status
+
+      const reason = window.prompt('Reason for cancelling this request (the driver will see it):', '')
+      if (reason === null) return
+      if (reason.trim() === '') {
+        if (currentStatus === 'accepted') {
+          setError('A reason is required to cancel an accepted request.')
+          return
+        }
+        if (freshRow === undefined) {
+          setError("Please add a reason — the request's current status could not be verified.")
+          return
+        }
+      }
+      if (reason.trim().length > 200) {
+        setError('Please keep the reason under 200 characters.')
+        return
+      }
+
+      setError('')
+      setSuccess('')
+      setCancellingTripId(match.trip_id)
+      try {
+        const { error: cancelError } = await supabase.rpc('cancel_request', {
+          p_request_id: requestId,
+          p_reason: reason.trim() === '' ? null : reason.trim(),
+        })
+        if (cancelError) {
+          // The request may have changed outside this page (the
+          // driver accepted or declined it, or it was cancelled
+          // elsewhere) — resync the card to the database state so
+          // a stale Cancel button does not keep failing the same
+          // way. If the resync itself fails, say so instead of
+          // leaving the stale button looking authoritative.
+          const row = await refreshRequestState(match.trip_id)
+          setError(
+            row === undefined
+              ? `${cancelError.message} Refresh the page to see the request's current state.`
+              : cancelError.message,
+          )
+          return
+        }
+        // The cancelled row still occupies the rider/trip pair,
+        // so the trip stays in the requested set and the card
+        // shows the end state ("Request cancelled") instead of
+        // offering Request ride again — a new insert would only
+        // be rejected.
+        setOpenRequestByTrip((current) => {
+          const next = { ...current }
+          delete next[match.trip_id]
+          return next
+        })
+        setClosedRequestByTrip((current) => ({ ...current, [match.trip_id]: 'cancelled' }))
+        setRequestedTripIds((current) => (current.includes(match.trip_id) ? current : [...current, match.trip_id]))
+        setSuccess('Request cancelled. If a card hold was placed, it will be released automatically.')
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not cancel the request.')
+      } finally {
+        setCancellingTripId(null)
+      }
+    } finally {
+      cancellingRef.current.delete(match.trip_id)
     }
   }
 
@@ -925,10 +1162,26 @@ useEffect(() => {
                           disabled={requestedTripIds.includes(match.trip_id) || requestingId !== null}
                           onClick={() => requestRide(match)}
                         >
-                          {requestedTripIds.includes(match.trip_id)
-                            ? 'Request sent'
-                            : 'Request ride'}
+                          {openRequestByTrip[match.trip_id]
+                            ? openRequestByTrip[match.trip_id].request_status === 'accepted'
+                              ? 'Request accepted'
+                              : 'Request sent'
+                            : closedRequestByTrip[match.trip_id]
+                              ? `Request ${closedRequestByTrip[match.trip_id]}`
+                              : requestedTripIds.includes(match.trip_id)
+                                ? 'Request sent'
+                                : 'Request ride'}
                         </Button>
+                        {openRequestByTrip[match.trip_id] && (
+                          <Button
+                            variant="outline-danger"
+                            className="ms-2"
+                            disabled={cancellingTripId !== null || requestingId !== null}
+                            onClick={() => cancelRideRequest(match)}
+                          >
+                            {cancellingTripId === match.trip_id ? 'Working…' : 'Cancel request'}
+                          </Button>
+                        )}
                       </Card.Body>
                     </Card>
                   </Col>
