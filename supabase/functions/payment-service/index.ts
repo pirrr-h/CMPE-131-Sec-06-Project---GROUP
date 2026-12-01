@@ -92,6 +92,18 @@ function holdKey(requestId: string): string {
   return `poolr-hold-v2-${requestId}`;
 }
 
+// The idempotency key for a fresh hold that replaces a released one
+// on the same request (the request was cancelled and later revived
+// by an accepted ride offer). Derived from the request and the
+// released intent it replaces, so a retry of the same re-hold
+// returns that re-hold's intent, while a later re-hold after
+// another release builds on the newer intent and gets a new key.
+// Hold-side only: the drainer never places holds, so it carries no
+// copy of this builder, just as it carries no copy of holdKey.
+function reholdKey(requestId: string, releasedIntentId: string): string {
+  return `poolr-hold-v2-${requestId}-re-${releasedIntentId}`;
+}
+
 // The idempotency key for capturing one payment's held intent. Derived
 // only from the payment id, so a capture retried after a timeout is
 // the same operation to Stripe, never a second capture.
@@ -256,9 +268,32 @@ async function holdPayment(userId: string, requestId: string, paymentMethodId: s
     .eq("request_id", request.request_id)
     .maybeSingle();
 
+  let freshHoldKey: string | null = null;
+  let releasedPaymentId: string | null = null;
   if (existingPayment?.stripe_payment_intent_id) {
     const existingIntent = await stripe.paymentIntents.retrieve(existingPayment.stripe_payment_intent_id);
-    if (existingIntent.status === "requires_action") {
+    if (existingPayment.payment_status === "released") {
+      // A released payment is settled and finished, whatever its
+      // intent's final Stripe state: a plain release cancels the
+      // intent, but a release the drainer settled by refunding a
+      // captured intent leaves that intent 'succeeded'. It must never
+      // be synced back to held or captured — the request was
+      // cancelled and has since been revived by an accepted ride
+      // offer (the checks above guarantee it is accepted again), so
+      // a fresh hold is placed below instead. If the old intent is
+      // somehow still cancellable, cancel it first so no second
+      // authorization lingers on the rider's card. The fresh hold
+      // gets its own idempotency key: reusing the original key would
+      // return the old intent instead of creating a new one.
+      if (existingIntent.status === "requires_capture"
+        || existingIntent.status === "requires_action"
+        || existingIntent.status === "requires_confirmation"
+        || existingIntent.status === "requires_payment_method") {
+        await stripe.paymentIntents.cancel(existingIntent.id);
+      }
+      releasedPaymentId = existingPayment.payment_id;
+      freshHoldKey = reholdKey(request.request_id, existingIntent.id);
+    } else if (existingIntent.status === "requires_action") {
       return {
         paymentId: existingPayment.payment_id,
         status: "requires_action",
@@ -266,8 +301,7 @@ async function holdPayment(userId: string, requestId: string, paymentMethodId: s
         clientSecret: existingIntent.client_secret,
         message: "Additional card authentication is required.",
       };
-    }
-    if (existingIntent.status === "requires_capture" || existingIntent.status === "succeeded") {
+    } else if (existingIntent.status === "requires_capture" || existingIntent.status === "succeeded") {
       const chargeId = typeof existingIntent.latest_charge === "string"
         ? existingIntent.latest_charge
         : existingIntent.latest_charge?.id ?? null;
@@ -286,8 +320,9 @@ async function holdPayment(userId: string, requestId: string, paymentMethodId: s
         amount: Number(request.fare_amount),
         currency: "usd",
       };
+    } else {
+      throw new Error(`The existing payment needs attention (Stripe status: ${existingIntent.status}). Contact support before trying another payment method.`);
     }
-    throw new Error(`The existing payment needs attention (Stripe status: ${existingIntent.status}). Contact support before trying another payment method.`);
   }
 
   // Confirm the supplied payment method belongs to this rider's Stripe customer.
@@ -298,6 +333,23 @@ async function holdPayment(userId: string, requestId: string, paymentMethodId: s
   }
   const amount = dollarsToCents(request.fare_amount);
   const platformFee = Math.min(amount, Math.round(amount * Math.max(0, PLATFORM_FEE_BPS) / 10_000));
+
+  if (releasedPaymentId) {
+    // Clear any still-pending release jobs for the replaced payment
+    // before the fresh intent is created. queue_payment_jobs refuses
+    // to queue a job for a payment that already has a pending or
+    // processing one, so a leftover job would strand the release of
+    // this new hold if the revived request is cancelled again. A
+    // failure here aborts the hold before any money moves.
+    const { error: clearError } = await admin
+      .from("payment_jobs")
+      .delete()
+      .eq("payment_id", releasedPaymentId)
+      .eq("action", "release")
+      .eq("job_status", "pending")
+      .is("claimed_at", null);
+    if (clearError) throw new Error("The earlier release could not be cleared. Please try again.");
+  }
 
   // Idempotency prevents duplicate authorizations on client retries. The
   // v2 in the key keeps this request shape separate from the earlier one
@@ -320,7 +372,7 @@ async function holdPayment(userId: string, requestId: string, paymentMethodId: s
       poolr_driver_id: trip.creator_id,
     },
     transfer_group: `poolr_trip_${request.trip_id}`,
-  }, { idempotencyKey: holdKey(request.request_id) });
+  }, { idempotencyKey: freshHoldKey ?? holdKey(request.request_id) });
 
   if (!["requires_action", "requires_capture", "succeeded"].includes(intent.status)) {
     throw new Error(`Payment authorization was not completed (status: ${intent.status}).`);
