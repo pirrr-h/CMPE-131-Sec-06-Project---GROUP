@@ -113,6 +113,8 @@ interface OfferRow {
   available_seats: number
   origin_area: string | null
   destination_area: string | null
+  origin_label: string | null
+  destination_label: string | null
   offer_status: string
   created_at: string
 }
@@ -540,8 +542,8 @@ export default function TripRequests({
                   className="d-flex justify-content-between align-items-center"
                 >
                   <div>
-                    <strong>{o.origin_area ?? 'Origin'}</strong> →{' '}
-                    <strong>{o.destination_area ?? 'Destination'}</strong>
+                    <strong>{o.origin_label ?? o.origin_area ?? 'Origin'}</strong> →{' '}
+                    <strong>{o.destination_label ?? o.destination_area ?? 'Destination'}</strong>
                     <div style={{ fontSize: '0.9em' }}>
                       Driver {o.driver_name ?? '—'}
                       {o.driver_rating != null &&
