@@ -169,8 +169,9 @@ export default function TripRequests({
   // The offer_id currently being accepted/declined.
   const [offerBusyId, setOfferBusyId] = useState<string | null>(null)
   // loadMyRequests: (re)fetches the signed-in rider's own requests for
-  // the "Requests I sent" section. Cancelled requests are filtered out
-  // so dead requests do not pile up in the list.
+  // the "Requests I sent" section. Every request is shown, including
+  // cancelled ones (with their status badge) — the rider's requested
+  // trips stay visible instead of silently disappearing.
   // Load generation: bumped whenever the effect cleans up (unmount
   // or user change), so a load started for an older session can
   // never write its results — or its error — into the new one.
@@ -185,7 +186,7 @@ export default function TripRequests({
       return
     }
     const rows = (data as MyRequestRow[]) ?? []
-    setMyRequests(rows.filter((r) => r.request_status !== 'cancelled'))
+    setMyRequests(rows)
   }, [])
 
   // loadOffers: (re)fetches the ride offers sent to the signed-in
