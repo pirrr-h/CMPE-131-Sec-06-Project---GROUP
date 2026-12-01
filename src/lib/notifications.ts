@@ -107,13 +107,52 @@ export function usePushRegistration(userId: string | null) {
 export function useNotificationPopups(userId: string | null) {
   const [popups, setPopups] = useState<PoolrNotification[]>([])
 
-  // Removes one pop-up from the stack by its notification id.
+  function addPopup(notification: PoolrNotification) {
+    setPopups((current) => {
+      if (
+        current.some(
+          (popup) =>
+            popup.notification_id === notification.notification_id,
+        )
+      ) {
+        return current
+      }
+
+      return [...current.slice(-3), notification]
+    })
+  }
+
   function dismissPopup(notificationId: string) {
-    setPopups((current) => current.filter((popup) => popup.notification_id !== notificationId))
+    setPopups((current) =>
+      current.filter(
+        (popup) => popup.notification_id !== notificationId,
+      ),
+    )
   }
 
   useEffect(() => {
     if (!userId) return
+
+    let cancelled = false
+
+    async function loadRecentNotifications() {
+      const { data, error } = await supabase
+        .from('notifications')
+        .select(
+          'notification_id, user_id, type, title, body, trip_id, request_id, read_at, created_at',
+        )
+        .eq('user_id', userId)
+        .is('read_at', null)
+        .order('created_at', { ascending: false })
+        .limit(5)
+
+      if (cancelled || error) return
+
+      const recent = ((data as PoolrNotification[]) ?? []).reverse()
+      recent.forEach(addPopup)
+    }
+
+    void loadRecentNotifications()
 
     const channel = supabase
       .channel(`notification-popups-${userId}`)
@@ -126,16 +165,19 @@ export function useNotificationPopups(userId: string | null) {
           filter: `user_id=eq.${userId}`,
         },
         (payload) => {
-          const row = payload.new as PoolrNotification
-          setPopups((current) => [...current.slice(-3), row])
+          addPopup(payload.new as PoolrNotification)
         },
       )
       .subscribe()
 
     return () => {
+      cancelled = true
       void supabase.removeChannel(channel)
     }
   }, [userId])
 
-  return { popups, dismissPopup }
+  return {
+    popups,
+    dismissPopup,
+  }
 }
