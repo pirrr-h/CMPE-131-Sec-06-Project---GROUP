@@ -6,9 +6,7 @@ import { useProfile } from './lib/useProfile'
 import NotificationPopups from './components/NotificationPopups'
 import Auth from './pages/Auth'
 import Home from './pages/Home'
-import LetsGo from './pages/LetsGo'
 import PaymentSetup from './pages/PaymentSetup'
-import PublishRoute from './pages/PublishRoute'
 import TripRequests from './pages/TripRequests'
 import Vehicles from './pages/Vehicles'
 import VerifyIdentity from './pages/VerifyIdentity'
@@ -68,9 +66,7 @@ export default function App() {
           <Navbar.Brand as={Link} to="/">Poolr</Navbar.Brand>
           <Nav className="me-auto">
             <Nav.Link as={Link} to="/">Home</Nav.Link>
-            {canRide && <Nav.Link as={Link} to="/lets-go">Let&apos;s Go!</Nav.Link>}
             {canDrive && <Nav.Link as={Link} to="/vehicles">Vehicles</Nav.Link>}
-            {canDrive && <Nav.Link as={Link} to="/publish">Publish route</Nav.Link>}
             {(canDrive || canRide) && <Nav.Link as={Link} to="/requests">Requests</Nav.Link>}
             <Nav.Link as={Link} to="/payments">Payments</Nav.Link>
           </Nav>
@@ -83,13 +79,13 @@ export default function App() {
         <Routes>
           <Route path="/verify" element={<Navigate to="/" replace />} />
           <Route path="/" element={<Home userId={userId} profile={profile} />} />
+          <Route path="/lets-go" element={<Navigate to="/" replace />} />
+          <Route path="/publish" element={<Navigate to="/" replace />} />
           <Route path="/payments" element={<PaymentSetup userId={userId} profile={profile} />} />
-          {canRide && <Route path="/lets-go" element={<LetsGo userId={userId} />} />}
           {(canDrive || canRide) && (
             <Route path="/requests" element={<TripRequests userId={userId} profile={profile} />} />
           )}
           {canDrive && <Route path="/vehicles" element={<Vehicles userId={userId} />} />}
-          {canDrive && <Route path="/publish" element={<PublishRoute userId={userId} />} />}
           <Route path="*" element={<p>Page not found. Use the menu above.</p>} />
         </Routes>
       </Container>
