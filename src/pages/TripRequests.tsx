@@ -15,7 +15,8 @@
 //       (payment-service requires an accepted request), and the function
 //       enforces the trip's seat capacity, so over-accepting is refused
 //       by the database, not by this page.
-//   The trips themselves are read with the same query PublishRoute uses.
+//   The trips themselves are read with the same query the Home
+//   publish section uses.
 //
 // Rider side ("Requests I sent"):
 //   The signed-in rider's own requests, from list_my_requests() —
@@ -27,7 +28,7 @@
 //       and frees the seat);
 //     - an accepted request also mounts its TripPaymentCard.
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Badge, Button, Card, ListGroup, Spinner } from 'react-bootstrap'
 import { Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
@@ -107,6 +108,12 @@ export default function TripRequests({
     profile?.role === 'driver' || profile?.role === 'both' || profile?.role === 'admin'
   const canRide =
     profile?.role === 'rider' || profile?.role === 'both' || profile?.role === 'admin'
+  // Primitive stand-in for the profile object in effect dependencies:
+  // the object identity can change on an auth refresh even when
+  // nothing about the profile did, and depending on it directly
+  // would reload the page's data each time.
+  const profileKnown = profile !== null
+  const [reloadKey, setReloadKey] = useState(0)
   const [trips, setTrips] = useState<Trip[]>([])
   // Requests grouped by trip_id, loaded with the trips.
   const [requestsByTrip, setRequestsByTrip] = useState<Record<string, TripRequestRow[]>>({})
@@ -124,8 +131,15 @@ export default function TripRequests({
   // loadMyRequests: (re)fetches the signed-in rider's own requests for
   // the "Requests I sent" section. Cancelled requests are filtered out
   // so dead requests do not pile up in the list.
+  // Load generation: bumped whenever the effect cleans up (unmount
+  // or user change), so a load started for an older session can
+  // never write its results — or its error — into the new one.
+  const loadGenRef = useRef(0)
+
   const loadMyRequests = useCallback(async () => {
+    const gen = loadGenRef.current
     const { data, error } = await supabase.rpc('list_my_requests')
+    if (gen !== loadGenRef.current) return
     if (error) {
       setError(error.message)
       return
@@ -138,7 +152,9 @@ export default function TripRequests({
   // first load for every trip, and again for a single trip after an
   // accept/decline so the row's status updates in place.
   const loadRequests = useCallback(async (tripId: string) => {
+    const gen = loadGenRef.current
     const { data, error } = await supabase.rpc('list_trip_requests', { p_trip_id: tripId })
+    if (gen !== loadGenRef.current) return
     if (error) {
       setError(error.message)
       return
@@ -149,31 +165,55 @@ export default function TripRequests({
   // First load: the rider's own requests and the driver's trips load in
   // parallel — neither waits for or is blocked by the other, so a trips
   // query error cannot leave the rider section empty. The driver's
-  // trips use the same select as PublishRoute, then each trip's
+  // trips use the same select as the Home publish section, then each trip's
   // requests load.
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      const mine = loadMyRequests()
-      const { data, error } = await supabase
-        .from('trips')
-        .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
-        .eq('creator_id', userId)
-        .neq('trip_status', 'cancelled')
-        .order('departure_time', { ascending: false })
-      if (cancelled) return
-      if (error) {
-        setError(error.message)
-      } else {
-        const list = (data as Trip[]) ?? []
-        setTrips(list)
-        await Promise.all(list.map((t) => loadRequests(t.trip_id)))
+      try {
+        // Each side loads only when the account's role uses it (or
+        // while the profile is still unknown). The catch on mine
+        // keeps its rejection handled even if the trips load throws
+        // first and mine is never awaited.
+        const mine = (canRide || !profileKnown)
+          ? loadMyRequests().catch((err) => {
+              if (!cancelled) {
+                setError(err instanceof Error ? err.message : 'Could not load your requests.')
+              }
+            })
+          : Promise.resolve()
+        if (canDrive || !profileKnown) {
+          const { data, error } = await supabase
+            .from('trips')
+            .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
+            .eq('creator_id', userId)
+            .neq('trip_status', 'cancelled')
+            .order('departure_time', { ascending: false })
+          if (cancelled) return
+          if (error) {
+            setError(error.message)
+          } else {
+            const list = (data as Trip[]) ?? []
+            setTrips(list)
+            await Promise.all(list.map((t) => loadRequests(t.trip_id)))
+          }
+        }
+        await mine
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Could not load your trips and requests.')
+        }
+      } finally {
+        // The spinner must clear even if a load rejected, or the
+        // page sits on "Loading…" forever.
+        if (!cancelled) setLoading(false)
       }
-      await mine
-      if (!cancelled) setLoading(false)
     })()
-    return () => { cancelled = true }
-  }, [userId, loadRequests, loadMyRequests])
+    return () => {
+      cancelled = true
+      loadGenRef.current += 1
+    }
+  }, [userId, loadRequests, loadMyRequests, canDrive, canRide, profileKnown, reloadKey])
 
   // respond: the Accept / Decline buttons. Calls respond_to_request with
   // the driver's session (the function checks the caller owns the trip),
@@ -182,13 +222,23 @@ export default function TripRequests({
     setError('')
     setNotice('')
     setBusyId(requestId)
-    const { error } = await supabase.rpc('respond_to_request', {
-      p_request_id: requestId,
-      p_accept: accept,
-    })
-    if (error) setError(error.message)
-    else await loadRequests(tripId)
-    setBusyId(null)
+    try {
+      const { error } = await supabase.rpc('respond_to_request', {
+        p_request_id: requestId,
+        p_accept: accept,
+      })
+      if (error) {
+        setError(error.message)
+        return
+      }
+      await loadRequests(tripId)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update the request.')
+    } finally {
+      // Always release the row's buttons, even if the call or the
+      // reload threw — otherwise they stay disabled for good.
+      setBusyId(null)
+    }
   }
 
   // cancelMine: the Cancel button on one of the rider's own requests.
@@ -224,8 +274,16 @@ export default function TripRequests({
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not cancel the request.')
     } finally {
-      await loadMyRequests()
-      setMyBusyId(null)
+      // The nested finally guarantees the busy state clears even if
+      // the reload itself throws; a reload failure is shown, not
+      // left as an unhandled rejection.
+      try {
+        await loadMyRequests()
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not reload your requests.')
+      } finally {
+        setMyBusyId(null)
+      }
     }
   }
 
@@ -237,22 +295,22 @@ export default function TripRequests({
     )
   }
 
-  if (trips.length === 0 && myRequests.length === 0) {
+  const showTrips = (canDrive || !profile) && trips.length > 0
+  const showMine = (canRide || !profile) && myRequests.length > 0
+
+  if (!error && !showTrips && !showMine) {
     return (
       <>
-        {error && (
-          <Alert variant="danger" className="mt-4">{error}</Alert>
-        )}
         {notice && (
           <Alert variant="success" className="mt-4">{notice}</Alert>
         )}
         <Alert variant="info" className="mt-4">
           Nothing to show yet — you have not published any routes, and you
           have no active ride requests.{' '}
-          {canDrive && <Link to="/publish">Publish a route</Link>}
+          {canDrive && <Link to="/">Publish a route</Link>}
           {canDrive && canRide && ' or '}
-          {canRide && <Link to="/lets-go">request a ride</Link>}
-          {(canDrive || canRide) && ' first.'}
+          {canRide && <Link to="/">request a ride</Link>}
+          {(canDrive || canRide) && ' from Home first.'}
         </Alert>
       </>
     )
@@ -260,10 +318,25 @@ export default function TripRequests({
 
   return (
     <>
-      {error && <Alert variant="danger" className="mt-4">{error}</Alert>}
+      {error && (
+        <Alert variant="danger" className="mt-4">
+          {error}{' '}
+          <Button
+            size="sm"
+            variant="outline-danger"
+            onClick={() => {
+              setError('')
+              setLoading(true)
+              setReloadKey((k) => k + 1)
+            }}
+          >
+            Try again
+          </Button>
+        </Alert>
+      )}
       {notice && <Alert variant="success" className="mt-4">{notice}</Alert>}
 
-      {trips.length > 0 && (
+      {showTrips && (
         <>
           <h2 className="mt-4">Trip requests</h2>
           {trips.map((trip) => {
@@ -334,7 +407,7 @@ export default function TripRequests({
         </>
       )}
 
-      {myRequests.length > 0 && (
+      {showMine && (
         <>
           <h3 className="mt-4">Requests I sent</h3>
           <Card className="mb-3">
