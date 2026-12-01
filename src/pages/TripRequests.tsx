@@ -31,6 +31,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { Alert, Badge, Button, Card, ListGroup, Spinner } from 'react-bootstrap'
 import { Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
+import type { Profile } from '../lib/useProfile'
 import TripPaymentCard from '../components/TripPaymentCard'
 
 interface Trip {
@@ -93,7 +94,19 @@ function statusVariant(status: string): string {
   }
 }
 
-export default function TripRequests({ userId }: { userId: string }) {
+export default function TripRequests({
+  userId,
+  profile,
+}: {
+  userId: string
+  profile: Profile | null
+}) {
+  // Role gates for the empty-state links, matching App.tsx: a
+  // driver-only account is not offered the rider page and vice versa.
+  const canDrive =
+    profile?.role === 'driver' || profile?.role === 'both' || profile?.role === 'admin'
+  const canRide =
+    profile?.role === 'rider' || profile?.role === 'both' || profile?.role === 'admin'
   const [trips, setTrips] = useState<Trip[]>([])
   // Requests grouped by trip_id, loaded with the trips.
   const [requestsByTrip, setRequestsByTrip] = useState<Record<string, TripRequestRow[]>>({})
@@ -103,18 +116,22 @@ export default function TripRequests({ userId }: { userId: string }) {
   const [busyId, setBusyId] = useState<string | null>(null)
   // The signed-in rider's own requests (the "Requests I sent" section).
   const [myRequests, setMyRequests] = useState<MyRequestRow[]>([])
-  // The request_id currently being answered/cancelled on the rider side.
+  // The request_id currently being cancelled on the rider side.
   const [myBusyId, setMyBusyId] = useState<string | null>(null)
+  // A one-line success message (e.g. after a cancellation).
+  const [notice, setNotice] = useState('')
 
   // loadMyRequests: (re)fetches the signed-in rider's own requests for
-  // the "Requests I sent" section.
+  // the "Requests I sent" section. Cancelled requests are filtered out
+  // so dead requests do not pile up in the list.
   const loadMyRequests = useCallback(async () => {
     const { data, error } = await supabase.rpc('list_my_requests')
     if (error) {
       setError(error.message)
       return
     }
-    setMyRequests((data as MyRequestRow[]) ?? [])
+    const rows = (data as MyRequestRow[]) ?? []
+    setMyRequests(rows.filter((r) => r.request_status !== 'cancelled'))
   }, [])
 
   // loadRequests: (re)fetches the request list for one trip. Called on
@@ -129,29 +146,32 @@ export default function TripRequests({ userId }: { userId: string }) {
     setRequestsByTrip((prev) => ({ ...prev, [tripId]: (data as TripRequestRow[]) ?? [] }))
   }, [])
 
-  // First load: my trips (same select as PublishRoute), then each trip's
-  // requests.
+  // First load: the rider's own requests and the driver's trips load in
+  // parallel — neither waits for or is blocked by the other, so a trips
+  // query error cannot leave the rider section empty. The driver's
+  // trips use the same select as PublishRoute, then each trip's
+  // requests load.
   useEffect(() => {
     let cancelled = false
-    supabase
-      .from('trips')
-      .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
-      .eq('creator_id', userId)
-      .neq('trip_status', 'cancelled')
-      .order('departure_time', { ascending: false })
-      .then(async ({ data, error }) => {
-        if (cancelled) return
-        if (error) {
-          setError(error.message)
-          setLoading(false)
-          return
-        }
+    void (async () => {
+      const mine = loadMyRequests()
+      const { data, error } = await supabase
+        .from('trips')
+        .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
+        .eq('creator_id', userId)
+        .neq('trip_status', 'cancelled')
+        .order('departure_time', { ascending: false })
+      if (cancelled) return
+      if (error) {
+        setError(error.message)
+      } else {
         const list = (data as Trip[]) ?? []
         setTrips(list)
         await Promise.all(list.map((t) => loadRequests(t.trip_id)))
-        await loadMyRequests()
-        if (!cancelled) setLoading(false)
-      })
+      }
+      await mine
+      if (!cancelled) setLoading(false)
+    })()
     return () => { cancelled = true }
   }, [userId, loadRequests, loadMyRequests])
 
@@ -160,6 +180,7 @@ export default function TripRequests({ userId }: { userId: string }) {
   // then reloads that trip's requests so the new status shows.
   async function respond(tripId: string, requestId: string, accept: boolean) {
     setError('')
+    setNotice('')
     setBusyId(requestId)
     const { error } = await supabase.rpc('respond_to_request', {
       p_request_id: requestId,
@@ -174,7 +195,11 @@ export default function TripRequests({ userId }: { userId: string }) {
   // Asks for a reason first (the database requires one for an accepted
   // request), then calls cancel_request — it frees the seat and queues
   // the refund-policy release job for any held payment, so a paid hold
-  // comes back through the drainer at the policy percent.
+  // comes back through the drainer at the policy percent. The list is
+  // reloaded in the finally block, success or failure, so a row whose
+  // status changed since the page loaded (e.g. the driver accepted it,
+  // which makes a reason mandatory) refreshes instead of failing the
+  // same way on every retry.
   async function cancelMine(req: MyRequestRow) {
     const reason = window.prompt('Reason for cancelling this request (the driver will see it):', '')
     if (reason === null) return
@@ -182,7 +207,12 @@ export default function TripRequests({ userId }: { userId: string }) {
       setError('A reason is required to cancel an accepted request.')
       return
     }
+    if (reason.trim().length > 200) {
+      setError('Please keep the reason under 200 characters.')
+      return
+    }
     setError('')
+    setNotice('')
     setMyBusyId(req.request_id)
     try {
       const { error } = await supabase.rpc('cancel_request', {
@@ -190,10 +220,11 @@ export default function TripRequests({ userId }: { userId: string }) {
         p_reason: reason.trim() === '' ? null : reason.trim(),
       })
       if (error) setError(error.message)
-      else await loadMyRequests()
+      else setNotice('Request cancelled. If a card hold was placed, it will be released automatically.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not cancel the request.')
     } finally {
+      await loadMyRequests()
       setMyBusyId(null)
     }
   }
@@ -208,85 +239,100 @@ export default function TripRequests({ userId }: { userId: string }) {
 
   if (trips.length === 0 && myRequests.length === 0) {
     return (
-      <Alert variant="info" className="mt-4">
-        Nothing to show yet — you have not published any routes, and you
-        have not sent any ride requests.{' '}
-        <Link to="/publish">Publish a route</Link> or{' '}
-        <Link to="/lets-go">request a ride</Link> first.
-      </Alert>
+      <>
+        {error && (
+          <Alert variant="danger" className="mt-4">{error}</Alert>
+        )}
+        {notice && (
+          <Alert variant="success" className="mt-4">{notice}</Alert>
+        )}
+        <Alert variant="info" className="mt-4">
+          Nothing to show yet — you have not published any routes, and you
+          have no active ride requests.{' '}
+          {canDrive && <Link to="/publish">Publish a route</Link>}
+          {canDrive && canRide && ' or '}
+          {canRide && <Link to="/lets-go">request a ride</Link>}
+          {(canDrive || canRide) && ' first.'}
+        </Alert>
+      </>
     )
   }
 
   return (
     <>
-      <h2 className="mt-4">Trip requests</h2>
-      {error && <Alert variant="danger">{error}</Alert>}
+      {error && <Alert variant="danger" className="mt-4">{error}</Alert>}
+      {notice && <Alert variant="success" className="mt-4">{notice}</Alert>}
 
-      {trips.map((trip) => {
-        const requests = requestsByTrip[trip.trip_id] ?? []
-        return (
-          <Card key={trip.trip_id} className="mb-3">
-            <Card.Header>
-              <strong>{trip.origin_address}</strong> → <strong>{trip.destination_address}</strong>{' '}
-              <Badge bg={trip.trip_status === 'posted' ? 'success' : 'secondary'}>{trip.trip_status}</Badge>
-              <div className="text-muted" style={{ fontSize: '0.9em' }}>
-                Departs {new Date(trip.departure_time).toLocaleString()} · {trip.available_seats} seat(s) open
-              </div>
-            </Card.Header>
-            {requests.length === 0 ? (
-              <Card.Body className="text-muted">No requests yet for this trip.</Card.Body>
-            ) : (
-              <ListGroup variant="flush">
-                {requests.map((r) => (
-                  <ListGroup.Item key={r.request_id} className="d-flex justify-content-between align-items-center">
-                    <div>
-                      <strong>{r.rider_name ?? 'Rider'}</strong>{' '}
-                      {r.rider_rating != null
-                        ? <span className="text-muted">★ {Number(r.rider_rating).toFixed(1)}</span>
-                        : <span className="text-muted">(new rider)</span>}
-                      <div style={{ fontSize: '0.9em' }}>
-                        {r.seat_requested} seat(s)
-                        {r.fare_amount != null && <> · fare ${Number(r.fare_amount).toFixed(2)}</>}
-                        {r.pick_up_label && (
-                          <> · pickup: {r.pick_up_label}{!r.is_exact && ' (approximate until accepted)'}</>
+      {trips.length > 0 && (
+        <>
+          <h2 className="mt-4">Trip requests</h2>
+          {trips.map((trip) => {
+          const requests = requestsByTrip[trip.trip_id] ?? []
+          return (
+            <Card key={trip.trip_id} className="mb-3">
+              <Card.Header>
+                <strong>{trip.origin_address}</strong> → <strong>{trip.destination_address}</strong>{' '}
+                <Badge bg={trip.trip_status === 'posted' ? 'success' : 'secondary'}>{trip.trip_status}</Badge>
+                <div className="text-muted" style={{ fontSize: '0.9em' }}>
+                  Departs {new Date(trip.departure_time).toLocaleString()} · {trip.available_seats} seat(s) open
+                </div>
+              </Card.Header>
+              {requests.length === 0 ? (
+                <Card.Body className="text-muted">No requests yet for this trip.</Card.Body>
+              ) : (
+                <ListGroup variant="flush">
+                  {requests.map((r) => (
+                    <ListGroup.Item key={r.request_id} className="d-flex justify-content-between align-items-center">
+                      <div>
+                        <strong>{r.rider_name ?? 'Rider'}</strong>{' '}
+                        {r.rider_rating != null
+                          ? <span className="text-muted">★ {Number(r.rider_rating).toFixed(1)}</span>
+                          : <span className="text-muted">(new rider)</span>}
+                        <div style={{ fontSize: '0.9em' }}>
+                          {r.seat_requested} seat(s)
+                          {r.fare_amount != null && <> · fare ${Number(r.fare_amount).toFixed(2)}</>}
+                          {r.pick_up_label && (
+                            <> · pickup: {r.pick_up_label}{!r.is_exact && ' (approximate until accepted)'}</>
+                          )}
+                        </div>
+                        <div>
+                          <Badge bg={statusVariant(r.request_status)}>{r.request_status}</Badge>{' '}
+                          {r.rider_reconfirmed && <Badge bg="info">reconfirmed</Badge>}{' '}
+                          {r.rider_at_pickup && <Badge bg="primary">at pickup</Badge>}
+                        </div>
+                        {r.request_status === 'accepted' && (
+                          <TripPaymentCard requestId={r.request_id} viewer="driver" />
                         )}
                       </div>
-                      <div>
-                        <Badge bg={statusVariant(r.request_status)}>{r.request_status}</Badge>{' '}
-                        {r.rider_reconfirmed && <Badge bg="info">reconfirmed</Badge>}{' '}
-                        {r.rider_at_pickup && <Badge bg="primary">at pickup</Badge>}
-                      </div>
-                      {r.request_status === 'accepted' && (
-                        <TripPaymentCard requestId={r.request_id} viewer="driver" />
+                      {r.request_status === 'pending' && trip.trip_status === 'posted' && (
+                        <div className="d-flex gap-2">
+                          <Button
+                            size="sm"
+                            variant="success"
+                            disabled={busyId === r.request_id}
+                            onClick={() => respond(trip.trip_id, r.request_id, true)}
+                          >
+                            {busyId === r.request_id ? 'Working…' : 'Accept'}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline-danger"
+                            disabled={busyId === r.request_id}
+                            onClick={() => respond(trip.trip_id, r.request_id, false)}
+                          >
+                            Decline
+                          </Button>
+                        </div>
                       )}
-                    </div>
-                    {r.request_status === 'pending' && trip.trip_status === 'posted' && (
-                      <div className="d-flex gap-2">
-                        <Button
-                          size="sm"
-                          variant="success"
-                          disabled={busyId === r.request_id}
-                          onClick={() => respond(trip.trip_id, r.request_id, true)}
-                        >
-                          {busyId === r.request_id ? 'Working…' : 'Accept'}
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline-danger"
-                          disabled={busyId === r.request_id}
-                          onClick={() => respond(trip.trip_id, r.request_id, false)}
-                        >
-                          Decline
-                        </Button>
-                      </div>
-                    )}
-                  </ListGroup.Item>
-                ))}
-              </ListGroup>
-            )}
-          </Card>
-        )
-      })}
+                    </ListGroup.Item>
+                  ))}
+                </ListGroup>
+              )}
+            </Card>
+            )
+          })}
+        </>
+      )}
 
       {myRequests.length > 0 && (
         <>
@@ -318,6 +364,15 @@ export default function TripRequests({ userId }: { userId: string }) {
                       <Badge bg={statusVariant(r.request_status)}>
                         {r.request_status}
                       </Badge>
+                      {(r.request_status === 'pending' ||
+                        r.request_status === 'accepted') && (
+                        <>
+                          {' '}
+                          <Badge bg={r.trip_status === 'posted' ? 'success' : 'secondary'}>
+                            trip: {r.trip_status}
+                          </Badge>
+                        </>
+                      )}
                     </div>
                     {r.request_status === 'accepted' && (
                       <TripPaymentCard requestId={r.request_id} viewer="rider" />
@@ -329,7 +384,7 @@ export default function TripRequests({ userId }: { userId: string }) {
                       <Button
                         size="sm"
                         variant="outline-danger"
-                        disabled={myBusyId === r.request_id}
+                        disabled={myBusyId !== null}
                         onClick={() => cancelMine(r)}
                       >
                         {myBusyId === r.request_id ? 'Working…' : 'Cancel request'}
