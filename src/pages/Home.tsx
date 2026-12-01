@@ -1,14 +1,24 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Alert, Badge, Button, Card, Col, Row, Spinner } from 'react-bootstrap'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { Alert, Badge, Button, Card, Col, Form, ListGroup, Row, Spinner } from 'react-bootstrap'
 import { Link, useNavigate } from 'react-router-dom'
 import HomeMap, { type HomeMapMarker } from '../components/HomeMap'
 import type { Profile } from '../lib/useProfile'
 import { supabase } from '../lib/supabase'
-import { riderPaymentBlocker } from '../lib/paymentSetup'
+import { driverPayoutBlocker, riderPaymentBlocker } from '../lib/paymentSetup'
+import { geocode, getRoute } from '../lib/geocode'
+import type { Place } from '../lib/geocode'
+import MapView from '../components/MapView'
 import LiveMap from '../components/LiveMap'
 import LiveUpdates from '../components/LiveUpdates'
 import TripPaymentCard from '../components/TripPaymentCard'
 
+// Home — the single main page. Rider mode carries the ride-request
+// form (the old Let's Go page) above the matching drivers; driver
+// mode carries the publish form and published-routes list (the
+// old Publish Route page) above the matching riders. The two old
+// pages are gone; their code lives here as the RideRequestForm
+// and PublishTripSection sections, behavior unchanged.
 interface HomeProps {
   userId: string
   profile: Profile | null
@@ -58,6 +68,12 @@ interface RiderMatch {
   dest_distance_miles: number
   minutes_apart: number
   match_score: number
+  // The driver's trip this rider matched (attached by the loader —
+  // the matching function answers per trip, and a match always
+  // belongs to one specific trip).
+  trip_id: string
+  trip_origin_address: string
+  trip_destination_address: string
 }
 
 interface PublishedTrip {
@@ -93,6 +109,11 @@ export default function Home({ userId, profile }: HomeProps) {
   const [driverMatches, setDriverMatches] = useState<DriverMatch[]>([])
   const [riderMatches, setRiderMatches] = useState<RiderMatch[]>([])
   const [requestedTripIds, setRequestedTripIds] = useState<string[]>([])
+  // The trip whose ride request is currently being sent (payment
+  // check + insert), so its button disables for the whole call —
+  // the payment check is a network round trip, and without this a
+  // second click during it could send the request twice.
+  const [requestingId, setRequestingId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
@@ -115,11 +136,41 @@ export default function Home({ userId, profile }: HomeProps) {
     }
   }
 
+  // useState reads defaultMode only once, so if the profile arrived
+  // after the first render, adopt the role's default mode now —
+  // adjusted during render, the same pattern as above. Without this,
+  // a late profile would leave a single-role user with no mode and
+  // no form (and the old /lets-go and /publish pages that used to be
+  // a way around it are gone).
+  if (mode === null && defaultMode !== null) {
+    setMode(defaultMode)
+  }
+
+  // If the account's role changed mid-session, a mode it can no
+  // longer use reconciles to the mode it can use — same render-time
+  // adjustment pattern. (Both-role and admin accounts keep either.)
+  if (mode === 'rider' && !canRide && canDrive) {
+    setMode('driver')
+  }
+  if (mode === 'driver' && !canDrive && canRide) {
+    setMode('rider')
+  }
+
+  // One load generation counter shared by both match loaders: when
+  // any load starts (a mode switch, a form save), every older
+  // in-flight load is stale — its results must not overwrite the
+  // newer load's state or clear its loading flag. Shared, not
+  // per-loader, so switching modes invalidates the other mode's
+  // in-flight load too.
+  const loadSeq = useRef(0)
+
   const loadRiderMatches = useCallback(async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setError('')
     setSuccess('')
 
+    try {
     const { data: routeData, error: routeError } = await supabase
       .from('rider_routes')
       .select(
@@ -132,6 +183,8 @@ export default function Home({ userId, profile }: HomeProps) {
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle()
+
+    if (seq !== loadSeq.current) return
 
     if (routeError) {
       setError(routeError.message)
@@ -149,6 +202,18 @@ export default function Home({ userId, profile }: HomeProps) {
     const currentRoute = routeData as unknown as RiderRoute
     setRoute(currentRoute)
 
+    // Seed the already-requested set from the database, so a trip
+    // this rider requested in an earlier visit shows "Request sent"
+    // instead of a live Request button (the insert would only bounce
+    // off the duplicate-request rule).
+    const { data: existing } = await supabase
+      .from('trip_requests')
+      .select('trip_id')
+      .eq('rider_id', userId)
+      .in('request_status', ['pending', 'accepted'])
+    if (seq !== loadSeq.current) return
+    setRequestedTripIds(((existing as { trip_id: string }[]) ?? []).map((r) => r.trip_id))
+
     const { data, error: matchError } = await supabase.rpc(
       'find_drivers_for_route',
       {
@@ -164,17 +229,26 @@ export default function Home({ userId, profile }: HomeProps) {
       },
     )
 
+    if (seq !== loadSeq.current) return
+
     if (matchError) setError(matchError.message)
     else setDriverMatches((data as DriverMatch[]) ?? [])
-
-    setLoading(false)
+    } catch (err) {
+      if (seq === loadSeq.current) {
+        setError(err instanceof Error ? err.message : 'Could not load matches.')
+      }
+    } finally {
+      if (seq === loadSeq.current) setLoading(false)
+    }
   }, [userId])
 
   const loadRiderMatchesForDriver = useCallback(async () => {
+    const seq = ++loadSeq.current
     setLoading(true)
     setError('')
     setSuccess('')
 
+    try {
     const { data: trips, error: tripError } = await supabase
       .from('trips')
       .select(
@@ -183,6 +257,8 @@ export default function Home({ userId, profile }: HomeProps) {
       .eq('creator_id', userId)
       .eq('trip_status', 'posted')
       .order('departure_time', { ascending: true })
+
+    if (seq !== loadSeq.current) return
 
     if (tripError) {
       setError(tripError.message)
@@ -193,6 +269,7 @@ export default function Home({ userId, profile }: HomeProps) {
     const matches: RiderMatch[] = []
 
     for (const trip of (trips as PublishedTrip[]) ?? []) {
+      if (seq !== loadSeq.current) return
       const { data, error: matchError } = await supabase.rpc(
         'find_riders_for_trip',
         {
@@ -209,12 +286,25 @@ export default function Home({ userId, profile }: HomeProps) {
       }
 
       for (const rider of (data as RiderMatch[]) ?? []) {
-        matches.push(rider)
+        matches.push({
+          ...rider,
+          trip_id: trip.trip_id,
+          trip_origin_address: trip.origin_address,
+          trip_destination_address: trip.destination_address,
+        })
       }
     }
 
+    if (seq !== loadSeq.current) return
+
     setRiderMatches(matches)
-    setLoading(false)
+    } catch (err) {
+      if (seq === loadSeq.current) {
+        setError(err instanceof Error ? err.message : 'Could not load matches.')
+      }
+    } finally {
+      if (seq === loadSeq.current) setLoading(false)
+    }
   }, [userId])
 
   // Loads the matches for the chosen mode whenever the mode changes.
@@ -227,22 +317,40 @@ export default function Home({ userId, profile }: HomeProps) {
     if (mode === 'driver') void loadRiderMatchesForDriver()
   }, [mode, loadRiderMatches, loadRiderMatchesForDriver])
 
+  // Leaving Home invalidates any in-flight match load, so it cannot
+  // write state after unmount.
+  useEffect(() => {
+    return () => {
+      loadSeq.current += 1
+    }
+  }, [])
+
   useEffect(() => {
   if (mode !== 'rider') return
 
   let cancelled = false
+  let acceptSeq = 0
 
   async function loadAcceptedTrip() {
+    const mySeq = ++acceptSeq
+    // Only trips that are still upcoming or underway count — once
+    // a trip completes, its live map and payment card leave Home
+    // (Kyaw's decision, 2026-11-30). The join reads the trip's
+    // status through the accepted request; riders may read trips
+    // they are accepted on, so the join is allowed.
     const { data, error: acceptedError } = await supabase
       .from('trip_requests')
-      .select('request_id, trip_id, request_status')
+      .select('request_id, trip_id, request_status, trips!inner(trip_status)')
       .eq('rider_id', userId)
       .eq('request_status', 'accepted')
+      .in('trips.trip_status', ['posted', 'in_progress'])
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle()
 
-    if (cancelled) return
+    // A burst of realtime events starts several of these; only the
+    // latest invocation may write the accepted-trip state.
+    if (cancelled || mySeq !== acceptSeq) return
 
     if (acceptedError) {
       setError(acceptedError.message)
@@ -265,17 +373,12 @@ export default function Home({ userId, profile }: HomeProps) {
         table: 'trip_requests',
         filter: `rider_id=eq.${userId}`,
       },
-      (payload) => {
-        const updatedRequest = payload.new as {
-          request_id: string
-          trip_id: string
-          request_status: string
-        }
-
-        if (updatedRequest.request_status === 'accepted') {
-          setAcceptedTripId(updatedRequest.trip_id)
-          setAcceptedRequestId(updatedRequest.request_id)
-        }
+      () => {
+        // Any change to one of the rider's own requests re-reads the
+        // latest accepted one — so a request that leaves 'accepted'
+        // (cancelled, declined) clears the payment card and live map
+        // instead of leaving them showing a dead trip.
+        void loadAcceptedTrip()
       },
     )
     .subscribe()
@@ -291,15 +394,19 @@ useEffect(() => {
   if (mode !== 'driver') return
 
   let cancelled = false
+  let driverAcceptSeq = 0
 
   async function loadDriverAcceptedTrip() {
+    const mySeq = ++driverAcceptSeq
     const { data: trips, error: tripsError } = await supabase
       .from('trips')
       .select('trip_id')
       .eq('creator_id', userId)
-      .eq('trip_status', 'posted')
+      .in('trip_status', ['posted', 'in_progress'])
 
-    if (cancelled) return
+    // Realtime bursts start several of these N+1 loops; only the
+    // latest invocation may write the accepted-trip state.
+    if (cancelled || mySeq !== driverAcceptSeq) return
 
     if (tripsError) {
       setError(tripsError.message)
@@ -312,7 +419,7 @@ useEffect(() => {
           p_trip_id: trip.trip_id,
         })
 
-      if (cancelled) return
+      if (cancelled || mySeq !== driverAcceptSeq) return
 
       if (requestsError) {
         setError(requestsError.message)
@@ -357,37 +464,55 @@ useEffect(() => {
   }, [userId, mode])
 
 
+
   async function requestRide(match: DriverMatch) {
     if (!route) return
 
     setError('')
     setSuccess('')
+    setRequestingId(match.trip_id)
 
-    const paymentBlocker = await riderPaymentBlocker()
-    if (paymentBlocker) {
-      setError(paymentBlocker)
-      return
+    try {
+      const paymentBlocker = await riderPaymentBlocker()
+      if (paymentBlocker) {
+        setError(paymentBlocker)
+        return
+      }
+
+      const { error: requestError } = await supabase
+        .from('trip_requests')
+        .insert({
+          trip_id: match.trip_id,
+          rider_id: userId,
+          seat_requested: route.seats_needed,
+          pick_up_address: route.origin_address,
+          pick_up_latitude: route.origin_latitude,
+          pick_up_longitude: route.origin_longitude,
+          request_status: 'pending',
+        })
+
+      if (requestError) {
+        // The database allows only one open request per rider per
+        // trip (a unique index), so a repeat click that slips past
+        // the disabled button — or a fresh page where this visit has
+        // forgotten the earlier request — lands here. Show it as
+        // what it is instead of the raw constraint error.
+        if ((requestError as { code?: string }).code === '23505') {
+          setRequestedTripIds((current) => [...current, match.trip_id])
+          setError('You already have an open request for this trip.')
+          return
+        }
+        setError(requestError.message)
+        return
+      }
+
+      setRequestedTripIds((current) => [...current, match.trip_id])
+      setSuccess('Ride request sent to the driver.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send the ride request.')
+    } finally {
+      setRequestingId(null)
     }
-
-    const { error: requestError } = await supabase
-      .from('trip_requests')
-      .insert({
-        trip_id: match.trip_id,
-        rider_id: userId,
-        seat_requested: route.seats_needed,
-        pick_up_address: route.origin_address,
-        pick_up_latitude: route.origin_latitude,
-        pick_up_longitude: route.origin_longitude,
-        request_status: 'pending',
-      })
-
-    if (requestError) {
-      setError(requestError.message)
-      return
-    }
-
-    setRequestedTripIds((current) => [...current, match.trip_id])
-    setSuccess('Ride request sent to the driver.')
   }
 
   const driverMarkers: HomeMapMarker[] = driverMatches.map((match) => ({
@@ -400,13 +525,21 @@ useEffect(() => {
   }))
 
   const riderMarkers: HomeMapMarker[] = riderMatches.map((match) => ({
-    id: match.route_id,
+    id: `${match.trip_id}:${match.route_id}`,
     longitude: Number(match.approx_origin_lng),
     latitude: Number(match.approx_origin_lat),
     title: match.rider_name ?? 'Potential rider',
     details: `${match.seats_needed} seat(s) · ${match.origin_distance_miles} miles away`,
     color: '#16a34a',
   }))
+
+  if (!profile) {
+    return (
+      <Alert variant="danger" className="mt-4">
+        Couldn&apos;t load your profile. Refresh the page to try again.
+      </Alert>
+    )
+  }
 
   if (!mode && canRide && canDrive) {
     return (
@@ -455,7 +588,7 @@ useEffect(() => {
           </p>
         </div>
 
-        {profile?.role === 'both' && (
+        {canRide && canDrive && (
           <Button
             variant="outline-secondary"
             onClick={() => setMode(mode === 'rider' ? 'driver' : 'rider')}
@@ -488,14 +621,21 @@ useEffect(() => {
       
 
 
+      {canRide && mode === 'rider' && (
+        <RideRequestForm userId={userId} onSaved={() => void loadRiderMatches()} />
+      )}
+
+      {canDrive && mode === 'driver' && (
+        <PublishTripSection userId={userId} onPublished={() => void loadRiderMatchesForDriver()} />
+      )}
+
       {loading ? (
         <p className="mt-4">
           <Spinner animation="border" size="sm" /> Finding matches…
         </p>
       ) : mode === 'rider' && !route ? (
         <Alert variant="info" className="mt-4">
-          Create a ride request first.{' '}
-          <Link to="/lets-go">Set your ride preferences</Link>.
+          Save your ride request above to see matching drivers.
         </Alert>
       ) : (
         <>
@@ -540,7 +680,7 @@ useEffect(() => {
                         </Card.Text>
 
                         <Button
-                          disabled={requestedTripIds.includes(match.trip_id)}
+                          disabled={requestedTripIds.includes(match.trip_id) || requestingId !== null}
                           onClick={() => requestRide(match)}
                         >
                           {requestedTripIds.includes(match.trip_id)
@@ -552,7 +692,7 @@ useEffect(() => {
                   </Col>
                 ))
               : riderMatches.map((match) => (
-                  <Col md={6} key={match.route_id}>
+                  <Col md={6} key={`${match.trip_id}:${match.route_id}`}>
                     <Card>
                       <Card.Body>
                         <Card.Title>
@@ -567,8 +707,11 @@ useEffect(() => {
                           {match.origin_distance_miles} miles from your route
                           <br />
                           Match score: {match.match_score}
+                          <br />
+                          Your trip: {match.trip_origin_address} →{' '}
+                          {match.trip_destination_address}
                         </Card.Text>
-                        <Badge bg="info">View in Requests</Badge>
+
                       </Card.Body>
                     </Card>
                   </Col>
@@ -576,6 +719,555 @@ useEffect(() => {
           </Row>
         </>
       )}
+    </>
+  )
+}
+
+// RideRequestForm: the old Let's Go page as a Home section. Saves the
+// rider's route (after the payment-setup check and geocoding), then
+// tells Home to reload the matches for the new route.
+function RideRequestForm({ userId, onSaved }: { userId: string; onSaved: () => void }) {
+  const [origin, setOrigin] = useState('')
+  const [destination, setDestination] = useState('')
+  const [departureDate, setDepartureDate] = useState('')
+  const [departureTime, setDepartureTime] = useState('')
+  const [seatsNeeded, setSeatsNeeded] = useState(1)
+  const [searchRadius, setSearchRadius] = useState(5)
+
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    setError('')
+    setSuccess('')
+    setBusy(true)
+
+    try {
+      if (!departureDate || !departureTime) {
+        throw new Error('Choose a departure date and time.')
+      }
+
+      const departure = new Date(
+        `${departureDate}T${departureTime}`,
+      )
+
+      if (departure.getTime() <= Date.now()) {
+        throw new Error('Departure time must be in the future.')
+      }
+
+      const paymentBlocker = await riderPaymentBlocker()
+      if (paymentBlocker) {
+        throw new Error(paymentBlocker)
+      }
+
+      const from = await geocode(origin)
+      const to = await geocode(destination)
+
+      const { error: insertError } = await supabase
+        .from('rider_routes')
+        .insert({
+          rider_id: userId,
+          departure_time: departure.toISOString(),
+          seats_needed: seatsNeeded,
+          search_radius_miles: searchRadius,
+
+          origin_address: from.address,
+          origin_latitude: from.latitude,
+          origin_longitude: from.longitude,
+
+          destination_address: to.address,
+          destination_latitude: to.latitude,
+          destination_longitude: to.longitude,
+        })
+
+      if (insertError) {
+        throw new Error(insertError.message)
+      }
+
+      setOrigin('')
+      setDestination('')
+      setDepartureDate('')
+      setDepartureTime('')
+      setSeatsNeeded(1)
+      setSearchRadius(5)
+      setSuccess('Your ride request was saved. Matching drivers are shown below.')
+      onSaved()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <h3 className="mt-4">Set your ride request</h3>
+
+      <p className="text-muted">
+        Tell us where you want to go, when you want to leave, and what kind
+        of ride you need.
+      </p>
+
+      {error && <Alert variant="danger">{error}</Alert>}
+      {success && <Alert variant="success">{success}</Alert>}
+
+      <Card>
+        <Card.Body>
+          <Form onSubmit={submit}>
+            <Row className="g-3">
+              <Col md={6}>
+                <Form.Label>Meeting spot</Form.Label>
+                <Form.Control
+                  required
+                  disabled={busy}
+                  placeholder="e.g. Daly City BART"
+                  value={origin}
+                  onChange={(e) => setOrigin(e.target.value)}
+                />
+              </Col>
+
+              <Col md={6}>
+                <Form.Label>Destination</Form.Label>
+                <Form.Control
+                  required
+                  disabled={busy}
+                  placeholder="e.g. San Jose State University"
+                  value={destination}
+                  onChange={(e) => setDestination(e.target.value)}
+                />
+              </Col>
+
+              <Col md={6}>
+                <Form.Label>Departure date</Form.Label>
+                <Form.Control
+                  type="date"
+                  required
+                  disabled={busy}
+                  value={departureDate}
+                  onChange={(e) => setDepartureDate(e.target.value)}
+                />
+              </Col>
+
+              <Col md={6}>
+                <Form.Label>Departure time</Form.Label>
+                <Form.Control
+                  type="time"
+                  required
+                  disabled={busy}
+                  value={departureTime}
+                  onChange={(e) => setDepartureTime(e.target.value)}
+                />
+              </Col>
+
+              <Col md={6}>
+                <Form.Label>Seats needed</Form.Label>
+                <Form.Control
+                  type="number"
+                  min={1}
+                  max={12}
+                  required
+                  disabled={busy}
+                  value={seatsNeeded}
+                  onChange={(e) => setSeatsNeeded(Number(e.target.value))}
+                />
+              </Col>
+
+              <Col md={6}>
+                <Form.Label>Matching radius</Form.Label>
+                <Form.Select
+                  disabled={busy}
+                  value={searchRadius}
+                  onChange={(e) => setSearchRadius(Number(e.target.value))}
+                >
+                  <option value={1}>Within 1 mile</option>
+                  <option value={5}>Within 5 miles</option>
+                  <option value={10}>Within 10 miles</option>
+                  <option value={25}>Within 25 miles</option>
+                </Form.Select>
+              </Col>
+            </Row>
+
+            <Button type="submit" className="mt-4" disabled={busy}>
+              {busy ? 'Saving…' : 'Find matching drivers'}
+            </Button>
+          </Form>
+        </Card.Body>
+      </Card>
+
+      <MapView
+        origin={origin}
+        destination={destination}
+      />
+    </>
+  )
+}
+
+// PublishTripSection: the old Publish Route page as a Home section.
+// The publish form (vehicle, addresses matched before confirming,
+// fare estimate) and the driver's published-routes list with
+// cancel, exactly as the page behaved.
+interface Vehicle {
+  vehicle_id: string
+  make: string
+  model: string
+  seat_count: number
+  mpg: number | null
+  documents_status: string
+  documents_exempt: boolean
+}
+
+// Whether a vehicle may be used to publish: the database refuses a
+// trip insert unless the vehicle's documents are verified (or the
+// vehicle is exempt) — checked again there, this only keeps the
+// selector honest about it.
+function vehicleEligible(v: Vehicle) {
+  return v.documents_exempt || v.documents_status === 'verified'
+}
+
+interface PubTrip {
+  trip_id: string
+  trip_status: string
+  departure_time: string
+  available_seats: number
+  origin_address: string
+  destination_address: string
+}
+
+// Loads the driver's own trips for the list, leaving cancelled trips out
+// of the view (they stay in the database, just not shown here).
+function fetchTrips(userId: string) {
+  return supabase
+    .from('trips')
+    .select('trip_id, trip_status, departure_time, available_seats, origin_address, destination_address')
+    .eq('creator_id', userId)
+    .neq('trip_status', 'cancelled')
+    .order('departure_time', { ascending: false })
+}
+
+function PublishTripSection({ userId, onPublished }: { userId: string; onPublished: () => void }) {
+  const [vehicles, setVehicles] = useState<Vehicle[]>([])
+  const [trips, setTrips] = useState<PubTrip[]>([])
+  const [vehicleId, setVehicleId] = useState('')
+  const [origin, setOrigin] = useState('')
+  const [destination, setDestination] = useState('')
+  const [departure, setDeparture] = useState('')
+  const [seats, setSeats] = useState(1)
+  const [error, setError] = useState('')
+  const [success, setSuccess] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [matched, setMatched] = useState<{ from: Place; to: Place } | null>(null)
+  // Route distance and the region gas price fetched alongside the
+  // address match, used only for the fare estimate shown before
+  // confirming. The database recomputes the real fare at insert.
+  const [routeMiles, setRouteMiles] = useState<number | null>(null)
+  const [gasPrice, setGasPrice] = useState<number | null>(null)
+  const [vehiclesLoading, setVehiclesLoading] = useState(true)
+  const [cancellingId, setCancellingId] = useState<string | null>(null)
+
+  // Reloads this driver's published trips for the list below.
+  const loadTrips = useCallback(async () => {
+    const { data, error } = await fetchTrips(userId)
+    if (error) {
+      setError(error.message)
+      return
+    }
+    setTrips((data as PubTrip[]) ?? [])
+  }, [userId])
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const { data, error } = await supabase
+          .from('vehicles')
+          .select('vehicle_id, make, model, seat_count, mpg, documents_status, documents_exempt')
+          .eq('user_id', userId)
+        if (cancelled) return
+        if (error) {
+          setError(error.message)
+        } else {
+          const list = (data as Vehicle[]) ?? []
+          setVehicles(list)
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Could not load your vehicles.')
+        }
+      } finally {
+        // The spinner must clear even if the query rejected, or the
+        // section sits on "Loading your vehicles…" forever.
+        if (!cancelled) setVehiclesLoading(false)
+      }
+      try {
+        const { data, error } = await fetchTrips(userId)
+        if (cancelled) return
+        if (error) setError(error.message)
+        else setTrips((data as PubTrip[]) ?? [])
+      } catch (err) {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Could not load your trips.')
+        }
+      }
+    })()
+    return () => { cancelled = true }
+  }, [userId])
+
+  const vehicle = vehicles.find((v) => v.vehicle_id === vehicleId)
+  const maxSeats = vehicle ? Math.max(1, vehicle.seat_count - 1) : 1
+
+  // Estimated fare per seat, mirroring the database formula
+  // (distance / mpg x gas price / seats, $1.00 minimum), with the
+  // 25 mpg default the database uses when a vehicle has none recorded.
+  // Guarded: a cleared seats field reads as 0 and a recorded mpg of 0
+  // would divide by zero, so both fall back instead of producing an
+  // infinite or NaN estimate.
+  const mpg = vehicle && vehicle.mpg != null && vehicle.mpg > 0 ? vehicle.mpg : 25
+  const estimatedFarePerSeat =
+    matched && routeMiles != null && gasPrice != null && vehicle && Number.isInteger(seats) && seats >= 1
+      ? Math.max(1, (routeMiles / mpg) * gasPrice / seats)
+      : null
+
+  async function publish(e: FormEvent) {
+    e.preventDefault()
+    setError('')
+    setSuccess('')
+    if (!vehicleId) {
+      setError('Choose a vehicle for this trip.')
+      return
+    }
+    const chosen = vehicles.find((v) => v.vehicle_id === vehicleId)
+    if (chosen && !vehicleEligible(chosen)) {
+      setError("That vehicle's documents are not verified yet — finish its documents on the Vehicles page first.")
+      return
+    }
+    if (new Date(departure).getTime() <= Date.now()) {
+      setError('Departure time must be in the future.')
+      return
+    }
+    setBusy(true)
+    try {
+      const payoutBlocker = await driverPayoutBlocker()
+      if (payoutBlocker) {
+        setError(payoutBlocker)
+        return
+      }
+      if (!matched) {
+        const from = await geocode(origin)
+        const to = await geocode(destination)
+        const route = await getRoute(from, to)
+        setRouteMiles(route?.distanceMiles ?? null)
+        const { data: price } = await supabase.rpc('current_gas_price', { p_region: from.region })
+        const priceNumber = Number(price)
+        setGasPrice(price != null && Number.isFinite(priceNumber) ? priceNumber : null)
+        setMatched({ from, to })
+        return
+      }
+      const from = matched.from
+      const to = matched.to
+      const route = await getRoute(from, to)
+      const { error } = await supabase.from('trips').insert({
+        creator_id: userId,
+        vehicle_id: vehicleId,
+        departure_time: new Date(departure).toISOString(),
+        available_seats: seats,
+        origin_address: from.address,
+        origin_latitude: from.latitude,
+        origin_longitude: from.longitude,
+        origin_region: from.region,
+        destination_address: to.address,
+        destination_latitude: to.latitude,
+        destination_longitude: to.longitude,
+        route_polyline: route?.polyline ?? null,
+        total_distance: route?.distanceMiles ?? null,
+        estimated_duration: route?.durationMinutes ?? null,
+      })
+      if (error) throw new Error(error.message)
+      setSuccess('Route published! Riders nearby can now find it.')
+      onPublished()
+      setMatched(null)
+      setRouteMiles(null)
+      setGasPrice(null)
+      setOrigin('')
+      setDestination('')
+      loadTrips()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Something went wrong.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Cancels one of this driver's published trips through the
+  // database (which cascades to its requests), then refreshes both
+  // this list and Home's matches — a cancelled trip's match cards
+  // must not linger on Home. The busy state blocks a double click
+  // from issuing the cancellation twice.
+  async function cancelTrip(tripId: string) {
+    setCancellingId(tripId)
+    try {
+      const { error } = await supabase.rpc('cancel_trip', { p_trip_id: tripId, p_reason: null })
+      if (error) {
+        setError(error.message)
+      } else {
+        void loadTrips()
+        onPublished()
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel the trip.')
+    } finally {
+      setCancellingId(null)
+    }
+  }
+
+  if (vehiclesLoading) {
+    return (
+      <p className="mt-4">
+        <Spinner animation="border" size="sm" /> Loading your vehicles…
+      </p>
+    )
+  }
+
+  if (vehicles.length === 0) {
+    // A failed vehicle query also lands here with an empty list —
+    // show the error, not the "you have no vehicle" message.
+    if (error) {
+      return (
+        <Alert variant="danger" className="mt-4">
+          {error}
+        </Alert>
+      )
+    }
+    return (
+      <Alert variant="info" className="mt-4">
+        You need a vehicle before you can publish a route. <Link to="/vehicles">Add one here</Link>.
+      </Alert>
+    )
+  }
+
+  return (
+    <>
+      <h3 className="mt-4">Publish a route</h3>
+      {error && <Alert variant="danger">{error}</Alert>}
+      {success && <Alert variant="success">{success}</Alert>}
+      {matched && (
+        <Alert variant="info">
+          <div>
+            <strong>Check the addresses we found:</strong>
+          </div>
+          <div>From: {matched.from.address}</div>
+          <div>To: {matched.to.address}</div>
+          {estimatedFarePerSeat != null && gasPrice != null && routeMiles != null && (
+            <div>
+              <strong>Estimated fare: ${estimatedFarePerSeat.toFixed(2)} per seat</strong>{' '}
+              ({routeMiles.toFixed(1)} mi at ${gasPrice.toFixed(2)}/gal — the final fare is set when you publish.)
+            </div>
+          )}
+          {estimatedFarePerSeat == null && (gasPrice == null || routeMiles == null) && (
+            <div>Estimate unavailable — the fare is set when you publish.</div>
+          )}
+          <div>If either one is not the place you meant, edit it above and press Publish route again to re-check.</div>
+        </Alert>
+      )}
+      <Card className="mb-4">
+        <Card.Body>
+          <Form onSubmit={publish}>
+            <Row className="g-3">
+              <Col md={6}>
+                <Form.Label>Vehicle</Form.Label>
+                <Form.Select
+                  disabled={busy}
+                  value={vehicleId}
+                  onChange={(e) => {
+                    setVehicleId(e.target.value)
+                    setSeats(1)
+                  }}
+                >
+                  <option value="">Select a vehicle…</option>
+                  {vehicles.map((v) => (
+                    <option key={v.vehicle_id} value={v.vehicle_id} disabled={!vehicleEligible(v)}>
+                      {v.make} {v.model}
+                      {vehicleEligible(v) ? '' : ' (documents not verified yet)'}
+                    </option>
+                  ))}
+                </Form.Select>
+                {vehicles.some((v) => !vehicleEligible(v)) && (
+                  <Form.Text>
+                    Vehicles with unverified documents can&apos;t be used yet — finish their
+                    documents on the <Link to="/vehicles">Vehicles page</Link>.
+                  </Form.Text>
+                )}
+              </Col>
+              <Col md={6}>
+                <Form.Label>Open seats for riders (max {maxSeats})</Form.Label>
+                <Form.Control type="number" min={1} max={maxSeats} required disabled={busy} value={seats} onChange={(e) => setSeats(Number(e.target.value))} />
+              </Col>
+              <Col md={6}>
+                <Form.Label>From</Form.Label>
+                <Form.Control
+                  required
+                  disabled={busy}
+                  placeholder="e.g. 50 Phelan Ave, San Francisco"
+                  value={origin}
+                  onChange={(e) => {
+                    setOrigin(e.target.value)
+                    setMatched(null)
+                    setRouteMiles(null)
+                    setGasPrice(null)
+                  }}
+                />
+              </Col>
+              <Col md={6}>
+                <Form.Label>To</Form.Label>
+                <Form.Control
+                  required
+                  disabled={busy}
+                  placeholder="e.g. 1 Washington Sq, San Jose"
+                  value={destination}
+                  onChange={(e) => {
+                    setDestination(e.target.value)
+                    setMatched(null)
+                    setRouteMiles(null)
+                    setGasPrice(null)
+                  }}
+                />
+              </Col>
+              <Col md={6}>
+                <Form.Label>Departure</Form.Label>
+                <Form.Control type="datetime-local" required disabled={busy} value={departure} onChange={(e) => setDeparture(e.target.value)} />
+              </Col>
+            </Row>
+            <Button type="submit" className="mt-3" disabled={busy || !vehicleId}>
+              {busy ? 'Publishing…' : matched ? 'Confirm & publish' : 'Publish route'}
+            </Button>
+          </Form>
+        </Card.Body>
+      </Card>
+      <MapView origin={origin} destination={destination} />
+
+      <h3>My published routes</h3>
+      <ListGroup>
+        {trips.length === 0 && <ListGroup.Item>Nothing published yet.</ListGroup.Item>}
+        {trips.map((t) => (
+          <ListGroup.Item key={t.trip_id} className="d-flex justify-content-between align-items-center">
+            <div>
+              <div>
+                {t.origin_address} → {t.destination_address}
+              </div>
+              <small className="text-muted">
+                {new Date(t.departure_time).toLocaleString()} · {t.available_seats} seats left{' '}
+                <Badge bg={t.trip_status === 'posted' ? 'success' : 'secondary'}>{t.trip_status}</Badge>
+              </small>
+            </div>
+            {t.trip_status === 'posted' && (
+              <Button size="sm" variant="outline-danger" disabled={cancellingId !== null} onClick={() => cancelTrip(t.trip_id)}>
+                Cancel
+              </Button>
+            )}
+          </ListGroup.Item>
+        ))}
+      </ListGroup>
     </>
   )
 }
