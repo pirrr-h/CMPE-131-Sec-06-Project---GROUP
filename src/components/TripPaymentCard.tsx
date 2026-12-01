@@ -10,6 +10,10 @@
 //   - A payment row recorded while authentication is still pending
 //     (payment_intent_status "requires_action") is NOT a hold yet:
 //     the rider gets the Confirm button again to resume it.
+//   - A released payment on an accepted request (the request was
+//     cancelled, its hold was released, and the request later came
+//     back as accepted through a ride offer): the rider gets the
+//     Confirm button again to place a fresh hold.
 //   - Driver, no payment yet: a note that the rider has not paid yet.
 //   - Payment held, trip not completed: a "payment held" note.
 //   - Payment held, trip completed: a Release payment button
@@ -127,12 +131,17 @@ export default function TripPaymentCard({
   // the state the server actually recorded. A failed re-read keeps the
   // state already on screen instead of blanking the payment out.
   async function reloadPayment() {
-    const { data, error } = await supabase
-      .from('payments')
-      .select('payment_id, payment_status, payment_intent_status')
-      .eq('request_id', requestId)
-      .maybeSingle()
-    if (!error) setPayment((data as PaymentRow | null) ?? null)
+    try {
+      const { data, error } = await supabase
+        .from('payments')
+        .select('payment_id, payment_status, payment_intent_status')
+        .eq('request_id', requestId)
+        .maybeSingle()
+      if (!error) setPayment((data as PaymentRow | null) ?? null)
+    } catch {
+      // A network-level failure keeps the state already on screen;
+      // the next mount or action reloads again.
+    }
   }
 
   // Runs one hold attempt and, when Stripe requires card
@@ -172,8 +181,10 @@ export default function TripPaymentCard({
         return
       }
       const result = await runHold(status.paymentMethodId)
-      if (result.status === 'held' || result.status === 'captured') {
+      if (result.status === 'held') {
         setNotice('Payment confirmed — the fare is held on your card until the trip completes.')
+      } else if (result.status === 'captured') {
+        setNotice('Payment confirmed — the fare has been collected.')
       } else if (result.status === 'requires_action') {
         setError('Your card still needs authentication. Tap Confirm payment to try again.')
       } else {
@@ -182,8 +193,11 @@ export default function TripPaymentCard({
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Payment failed.')
     } finally {
-      await reloadPayment()
-      setBusy(false)
+      try {
+        await reloadPayment()
+      } finally {
+        setBusy(false)
+      }
     }
   }
 
@@ -204,8 +218,11 @@ export default function TripPaymentCard({
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Capture failed.')
     } finally {
-      await reloadPayment()
-      setBusy(false)
+      try {
+        await reloadPayment()
+      } finally {
+        setBusy(false)
+      }
     }
   }
 
@@ -233,13 +250,15 @@ export default function TripPaymentCard({
   const isHeld = payment?.payment_status === 'held' && !needsAuth
   // Confirm (or resume) is offered only while the trip can still be
   // paid for: the trip is posted, and either there is no payment
-  // yet, a failed attempt to retry, or an authentication to finish.
-  // Any other recorded state (released, refunded, …) is shown as
-  // text, never as a fresh Confirm button.
+  // yet, a failed attempt to retry, an authentication to finish, or
+  // a released payment to replace with a fresh hold (a request that
+  // was cancelled and later revived by an accepted ride offer).
+  // Any other recorded state (refunded, …) is shown as text, never
+  // as a fresh Confirm button.
   const canConfirm =
     viewer === 'rider' &&
     tripStatus === 'posted' &&
-    (!payment || payment.payment_status === 'failed' || needsAuth)
+    (!payment || payment.payment_status === 'failed' || payment.payment_status === 'released' || needsAuth)
 
   return (
     <div className="mt-2">
@@ -268,6 +287,12 @@ export default function TripPaymentCard({
           <Link to="/payments" style={{ fontSize: '0.9em' }}>Manage card</Link>
         </span>
       ) : needsAuth ? (
+        <span className="text-muted" style={{ fontSize: '0.9em' }}>
+          {viewer === 'rider'
+            ? 'Your card still needs authentication, but this trip can no longer be paid for.'
+            : 'Waiting for the rider to confirm payment.'}
+        </span>
+      ) : payment?.payment_status === 'released' && tripStatus === 'posted' ? (
         <span className="text-muted" style={{ fontSize: '0.9em' }}>
           Waiting for the rider to confirm payment.
         </span>
