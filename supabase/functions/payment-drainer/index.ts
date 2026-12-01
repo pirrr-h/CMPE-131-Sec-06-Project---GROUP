@@ -482,14 +482,40 @@ async function releaseForJob(payment: PaymentRow, refundPercent = 100) {
   }
 
   const finalStatus = wasCaptured ? "refunded" : "released";
-  const { error: updateError } = await admin
-    .from("payments")
-    .update({
-      payment_status: finalStatus,
-      payment_intent_status: wasCaptured ? "succeeded" : "canceled",
-    })
-    .eq("payment_id", payment.payment_id);
-  if (updateError) throw new Error("Stripe release/refund succeeded but database update failed. Retry safely.");
+  // The write only lands while the row still points at the intent
+  // this settle worked on. If a re-hold for a revived request has
+  // already replaced the intent on the row, this settle must not
+  // overwrite the fresh hold's record — the empty result turns into
+  // a retry, and the retry's cancelled check above refuses because
+  // the request is accepted again.
+  let settledRows: { payment_id: string }[] | null;
+  if (payment.stripe_payment_intent_id) {
+    const res = await admin
+      .from("payments")
+      .update({
+        payment_status: finalStatus,
+        payment_intent_status: wasCaptured ? "succeeded" : "canceled",
+      })
+      .eq("payment_id", payment.payment_id)
+      .eq("stripe_payment_intent_id", payment.stripe_payment_intent_id)
+      .select("payment_id");
+    if (res.error) throw new Error("Stripe release/refund succeeded but database update failed. Retry safely.");
+    settledRows = res.data;
+  } else {
+    const res = await admin
+      .from("payments")
+      .update({
+        payment_status: finalStatus,
+        payment_intent_status: wasCaptured ? "succeeded" : "canceled",
+      })
+      .eq("payment_id", payment.payment_id)
+      .select("payment_id");
+    if (res.error) throw new Error("Stripe release/refund succeeded but database update failed. Retry safely.");
+    settledRows = res.data;
+  }
+  if (!settledRows || settledRows.length === 0) {
+    throw new Error("The payment changed while its release was settling. Retry safely.");
+  }
 
   return { paymentId: payment.payment_id, status: finalStatus };
 }
