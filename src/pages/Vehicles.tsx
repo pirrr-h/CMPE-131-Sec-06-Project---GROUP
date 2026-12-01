@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Alert, Badge, Button, Card, Col, Form, ListGroup, Row } from 'react-bootstrap'
 import { Link } from 'react-router-dom'
@@ -27,6 +27,8 @@ interface Vehicle {
   year: number
   seat_count: number
   car_type: string
+  documents_status: string
+  documents_exempt: boolean
 }
 
 interface DocFormState {
@@ -37,13 +39,17 @@ interface DocFormState {
   file: File | null
   busy: boolean
   message: string
+  // Bumped after a successful submit and used as the file input's
+  // key, so the uncontrolled input remounts empty — clearing the
+  // file state alone leaves the picked filename on screen.
+  fileKey: number
 }
 
 // Queries the vehicles table for this user's vehicles.
 function fetchVehicles(userId: string) {
   return supabase
     .from('vehicles')
-    .select('vehicle_id, make, model, year, seat_count, car_type')
+    .select('vehicle_id, make, model, year, seat_count, car_type, documents_status, documents_exempt')
     .eq('user_id', userId)
 }
 
@@ -57,6 +63,7 @@ function blankDocForm(): DocFormState {
     file: null,
     busy: false,
     message: '',
+    fileKey: 0,
   }
 }
 
@@ -93,27 +100,48 @@ export default function Vehicles({ userId }: { userId: string }) {
   const [licenseNote, setLicenseNote] = useState('')
   const [docForms, setDocForms] = useState<Record<string, DocFormState>>({})
   const [vinDrafts, setVinDrafts] = useState<Record<string, string>>({})
+  const [addingVehicle, setAddingVehicle] = useState(false)
+  const [savingVinId, setSavingVinId] = useState<string | null>(null)
 
   // Reloads the user's plain vehicle list into state.
+  // Data generation: bumped when the page's session ends (unmount
+  // or user change), so a load started earlier can never write its
+  // results — or its error — into a newer session.
+  const dataGenRef = useRef(0)
+
   const loadVehicles = useCallback(async () => {
-    const { data, error } = await fetchVehicles(userId)
-    if (error) setError(error.message)
-    else setVehicles(data as Vehicle[])
+    const gen = dataGenRef.current
+    try {
+      const { data, error } = await fetchVehicles(userId)
+      if (gen !== dataGenRef.current) return
+      if (error) setError(error.message)
+      else setVehicles(data as Vehicle[])
+    } catch (err) {
+      if (gen === dataGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not load vehicles.')
+      }
+    }
   }, [userId])
 
   // Reloads the verification overview (license state + vehicles with
   // their documents) from the driver-verification function.
   const loadOverview = useCallback(async () => {
+    const gen = dataGenRef.current
     try {
       const data = await getDriverOverview()
+      if (gen !== dataGenRef.current) return
       setOverview(data)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load verification state.')
+      if (gen === dataGenRef.current) {
+        setError(err instanceof Error ? err.message : 'Could not load verification state.')
+      }
     }
   }, [])
 
   useEffect(() => {
+    let cancelled = false
     fetchVehicles(userId).then(({ data, error }) => {
+      if (cancelled) return
       if (error) setError(error.message)
       else setVehicles(data as Vehicle[])
     })
@@ -122,19 +150,27 @@ export default function Vehicles({ userId }: { userId: string }) {
       .select('full_name')
       .eq('user_id', userId)
       .single()
-      .then(({ data }) => setProfileName((data?.full_name as string | null) ?? null))
+      .then(({ data }) => {
+        if (!cancelled) setProfileName((data?.full_name as string | null) ?? null)
+      })
     // Sync the license state first (this is where an identity scan that
     // used a driver license gets adopted, and where a finished license
     // scan lands), then load the overview that displays it.
     getLicenseStatus()
       .then((status) => {
-        if (status.adoptedFromIdentity) {
+        if (!cancelled && status.adoptedFromIdentity) {
           setLicenseNote('Your identity check used a driver license, so this step was already done.')
         }
       })
       .catch(() => undefined)
-      .finally(() => loadOverview())
-  }, [userId, loadVehicles, loadOverview])
+      .finally(() => {
+        if (!cancelled) void loadOverview()
+      })
+    return () => {
+      cancelled = true
+      dataGenRef.current += 1
+    }
+  }, [userId, loadOverview])
 
   // Starts the license scan: asks the function for the hosted Stripe
   // URL and sends the browser there, returning to this page afterwards.
@@ -162,23 +198,32 @@ export default function Vehicles({ userId }: { userId: string }) {
   // reloads both lists.
   async function add(e: FormEvent) {
     e.preventDefault()
+    if (addingVehicle) return
     setError('')
-    const { error } = await supabase.from('vehicles').insert({
-      user_id: userId,
-      make,
-      model,
-      year,
-      seat_count: seatCount,
-      car_type: carType,
-      mpg: mpg ? Number(mpg) : null,
-    })
-    if (error) setError(error.message)
-    else {
+    setAddingVehicle(true)
+    try {
+      const { error } = await supabase.from('vehicles').insert({
+        user_id: userId,
+        make,
+        model,
+        year,
+        seat_count: seatCount,
+        car_type: carType,
+        mpg: mpg ? Number(mpg) : null,
+      })
+      if (error) {
+        setError(error.message)
+        return
+      }
       setMake('')
       setModel('')
       setMpg('')
-      loadVehicles()
-      loadOverview()
+      void loadVehicles()
+      void loadOverview()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not add the vehicle.')
+    } finally {
+      setAddingVehicle(false)
     }
   }
 
@@ -187,9 +232,14 @@ export default function Vehicles({ userId }: { userId: string }) {
     return docForms[vehicleId] ?? blankDocForm()
   }
 
-  // Patches one vehicle's document-form state.
+  // Patches one vehicle's document-form state. The merge reads the
+  // previous state inside the updater — reading the render-closure
+  // copy instead could overwrite a newer patch with stale fields.
   function patchDocForm(vehicleId: string, patch: Partial<DocFormState>) {
-    setDocForms((prev) => ({ ...prev, [vehicleId]: { ...docFormFor(vehicleId), ...patch } }))
+    setDocForms((prev) => ({
+      ...prev,
+      [vehicleId]: { ...(prev[vehicleId] ?? blankDocForm()), ...patch },
+    }))
   }
 
   // Stores the file picked for one vehicle's document form.
@@ -200,10 +250,17 @@ export default function Vehicles({ userId }: { userId: string }) {
   // Saves the VIN typed for a vehicle onto the vehicle row.
   async function saveVin(vehicle: OverviewVehicle) {
     const vin = (vinDrafts[vehicle.vehicle_id] ?? '').trim()
-    if (!vin) return
-    const { error } = await supabase.from('vehicles').update({ vin }).eq('vehicle_id', vehicle.vehicle_id)
-    if (error) setError(error.message)
-    else loadOverview()
+    if (!vin || savingVinId !== null) return
+    setSavingVinId(vehicle.vehicle_id)
+    try {
+      const { error } = await supabase.from('vehicles').update({ vin }).eq('vehicle_id', vehicle.vehicle_id)
+      if (error) setError(error.message)
+      else void loadOverview()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save the VIN.')
+    } finally {
+      setSavingVinId(null)
+    }
   }
 
   // Uploads the picked document file, pre-checks the typed fields in
@@ -211,6 +268,7 @@ export default function Vehicles({ userId }: { userId: string }) {
   async function submitDoc(vehicle: OverviewVehicle, e: FormEvent) {
     e.preventDefault()
     const form = docFormFor(vehicle.vehicle_id)
+    if (form.busy) return
     if (!form.file) {
       patchDocForm(vehicle.vehicle_id, { message: 'Pick the document photo or scan first.' })
       return
@@ -239,10 +297,17 @@ export default function Vehicles({ userId }: { userId: string }) {
       patchDocForm(vehicle.vehicle_id, {
         busy: false,
         file: null,
+        fileKey: form.fileKey + 1,
         message: `Saved: ${result.docStatus}. ${result.notes}`,
       })
-      loadOverview()
+      void loadOverview()
     } catch (err) {
+      // Deliberately no storage cleanup here: the verification
+      // function inserts the document record before its later steps
+      // (VIN set, status refresh), so a client-side failure does not
+      // prove nothing was recorded — deleting the file could break
+      // a committed record. An unreferenced file in the private
+      // bucket is harmless by comparison.
       patchDocForm(vehicle.vehicle_id, {
         busy: false,
         message: err instanceof Error ? err.message : 'Could not save the document.',
@@ -292,9 +357,9 @@ export default function Vehicles({ userId }: { userId: string }) {
           </ListGroup.Item>
         ))}
       </ListGroup>
-      {vehicles.length > 0 && (
+      {vehicles.some((v) => v.documents_exempt || v.documents_status === 'verified') && (
         <p>
-          <Link to="/publish">Next: publish a route →</Link>
+          <Link to="/">Next: publish a route from Home →</Link>
         </p>
       )}
 
@@ -331,6 +396,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                       <Form.Label className="small mb-0">Vehicle VIN</Form.Label>
                       <Form.Control
                         placeholder={vehicle.vin ?? 'e.g. 1HGCM82633A004352'}
+                        disabled={savingVinId !== null}
                         value={vinDrafts[vehicle.vehicle_id] ?? ''}
                         onChange={(e) =>
                           setVinDrafts((prev) => ({ ...prev, [vehicle.vehicle_id]: e.target.value }))
@@ -338,7 +404,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                       />
                     </Col>
                     <Col md={4}>
-                      <Button variant="outline-primary" onClick={() => saveVin(vehicle)}>
+                      <Button variant="outline-primary" disabled={savingVinId !== null} onClick={() => saveVin(vehicle)}>
                         Save VIN
                       </Button>
                     </Col>
@@ -360,6 +426,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                       <Col md={4}>
                         <Form.Label className="small mb-0">Document type</Form.Label>
                         <Form.Select
+                          disabled={form.busy}
                           value={form.docType}
                           onChange={(e) =>
                             patchDocForm(vehicle.vehicle_id, { docType: e.target.value as VehicleDocType })
@@ -373,7 +440,9 @@ export default function Vehicles({ userId }: { userId: string }) {
                       <Col md={4}>
                         <Form.Label className="small mb-0">Document file</Form.Label>
                         <Form.Control
+                          key={form.fileKey}
                           type="file"
+                          disabled={form.busy}
                           accept="image/*,.pdf"
                           onChange={(e) => onDocFile(vehicle.vehicle_id, (e.target as HTMLInputElement).files?.[0] ?? null)}
                         />
@@ -382,6 +451,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                         <Form.Label className="small mb-0">Name printed on the document</Form.Label>
                         <Form.Control
                           required
+                          disabled={form.busy}
                           value={form.holderName}
                           onChange={(e) => patchDocForm(vehicle.vehicle_id, { holderName: e.target.value })}
                         />
@@ -390,6 +460,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                         <Form.Label className="small mb-0">VIN printed on the document</Form.Label>
                         <Form.Control
                           required
+                          disabled={form.busy}
                           value={form.vin}
                           onChange={(e) => patchDocForm(vehicle.vehicle_id, { vin: e.target.value })}
                         />
@@ -400,6 +471,7 @@ export default function Vehicles({ userId }: { userId: string }) {
                         </Form.Label>
                         <Form.Control
                           type="date"
+                          disabled={form.busy}
                           value={form.expiryDate}
                           onChange={(e) => patchDocForm(vehicle.vehicle_id, { expiryDate: e.target.value })}
                         />
@@ -428,21 +500,21 @@ export default function Vehicles({ userId }: { userId: string }) {
             <Form onSubmit={add}>
               <Row className="g-2">
                 <Col md={4}>
-                  <Form.Control placeholder="Make (Toyota)" required value={make} onChange={(e) => setMake(e.target.value)} />
+                  <Form.Control placeholder="Make (Toyota)" required disabled={addingVehicle} value={make} onChange={(e) => setMake(e.target.value)} />
                 </Col>
                 <Col md={4}>
-                  <Form.Control placeholder="Model (Camry)" required value={model} onChange={(e) => setModel(e.target.value)} />
+                  <Form.Control placeholder="Model (Camry)" required disabled={addingVehicle} value={model} onChange={(e) => setModel(e.target.value)} />
                 </Col>
                 <Col md={4}>
-                  <Form.Control type="number" min={1980} max={2100} required value={year} onChange={(e) => setYear(Number(e.target.value))} />
+                  <Form.Control type="number" min={1980} max={2100} required disabled={addingVehicle} value={year} onChange={(e) => setYear(Number(e.target.value))} />
                 </Col>
                 <Col md={4}>
                   <Form.Label className="small mb-0">Seats (including driver)</Form.Label>
-                  <Form.Control type="number" min={2} max={12} required value={seatCount} onChange={(e) => setSeatCount(Number(e.target.value))} />
+                  <Form.Control type="number" min={2} max={12} required disabled={addingVehicle} value={seatCount} onChange={(e) => setSeatCount(Number(e.target.value))} />
                 </Col>
                 <Col md={4}>
                   <Form.Label className="small mb-0">Type</Form.Label>
-                  <Form.Select value={carType} onChange={(e) => setCarType(e.target.value)}>
+                  <Form.Select disabled={addingVehicle} value={carType} onChange={(e) => setCarType(e.target.value)}>
                     <option value="sedan">Sedan</option>
                     <option value="suv">SUV</option>
                     <option value="coupe">Coupe</option>
@@ -451,10 +523,12 @@ export default function Vehicles({ userId }: { userId: string }) {
                 </Col>
                 <Col md={4}>
                   <Form.Label className="small mb-0">MPG (optional)</Form.Label>
-                  <Form.Control type="number" step="0.1" min={1} value={mpg} onChange={(e) => setMpg(e.target.value)} />
+                  <Form.Control type="number" step="0.1" min={1} disabled={addingVehicle} value={mpg} onChange={(e) => setMpg(e.target.value)} />
                 </Col>
               </Row>
-              <Button type="submit" className="mt-3">Add vehicle</Button>
+              <Button type="submit" className="mt-3" disabled={addingVehicle}>
+                {addingVehicle ? 'Adding…' : 'Add vehicle'}
+              </Button>
             </Form>
           </Card.Body>
         </Card>
