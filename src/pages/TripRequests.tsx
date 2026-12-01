@@ -21,17 +21,33 @@
 // Rider side ("Requests I sent"):
 //   The signed-in rider's own requests, from list_my_requests() —
 //   route and driver labels (area strings until a request is
-//   accepted, exact addresses after), status, fare. Per row:
+//   accepted, exact addresses after), status, fare. Each request is
+//   presented as its TRIP — a card headed by the trip's route and
+//   status with departure, seats and fare, mirroring how the driver
+//   side above lists each published trip (Kyaw's direction,
+//   2026-11-30: the rider's requested trip posted on this page just
+//   like the driver's trips). Inside the card, per request:
 //     - a pending or accepted request on a still-posted trip gets a
 //       Cancel button (cancel_request, with a reason — required for
 //       accepted requests; the database applies the refund policy
 //       and frees the seat);
 //     - an accepted request also mounts its TripPaymentCard.
+//
+// Rider side ("Offers for you"):
+//   Ride offers drivers sent this rider, from list_my_offers() —
+//   the driver-offers system on the ride_offers table, wired into
+//   the app 2026-11-30. Pending offers get Accept / Decline
+//   (respond_to_offer): accepting creates an accepted trip request
+//   on the spot (and withdraws the rider's other pending offers for
+//   the same route), so Accept runs the Wave 4 payment-setup gate
+//   first, exactly like requesting a ride. Declined and withdrawn
+//   offers are not shown.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Badge, Button, Card, ListGroup, Spinner } from 'react-bootstrap'
 import { Link } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
+import { riderPaymentBlocker } from '../lib/paymentSetup'
 import type { Profile } from '../lib/useProfile'
 import TripPaymentCard from '../components/TripPaymentCard'
 
@@ -82,6 +98,25 @@ interface MyRequestRow {
   cancel_reason: string | null
 }
 
+// One row of list_my_offers() (the fields this page shows): a ride
+// offer a driver sent this rider. Areas are approximate until the
+// offer is accepted, like everywhere else in the app.
+interface OfferRow {
+  offer_id: string
+  trip_id: string
+  route_id: string
+  driver_name: string | null
+  driver_rating: number | string | null
+  vehicle_make: string | null
+  vehicle_model: string | null
+  departure_time: string
+  available_seats: number
+  origin_area: string | null
+  destination_area: string | null
+  offer_status: string
+  created_at: string
+}
+
 // Badge colour per request status, matching the trip-status colours used
 // elsewhere in the app.
 function statusVariant(status: string): string {
@@ -127,7 +162,10 @@ export default function TripRequests({
   const [myBusyId, setMyBusyId] = useState<string | null>(null)
   // A one-line success message (e.g. after a cancellation).
   const [notice, setNotice] = useState('')
-
+  // Ride offers drivers sent this rider (the "Offers for you" section).
+  const [offers, setOffers] = useState<OfferRow[]>([])
+  // The offer_id currently being accepted/declined.
+  const [offerBusyId, setOfferBusyId] = useState<string | null>(null)
   // loadMyRequests: (re)fetches the signed-in rider's own requests for
   // the "Requests I sent" section. Cancelled requests are filtered out
   // so dead requests do not pile up in the list.
@@ -146,6 +184,27 @@ export default function TripRequests({
     }
     const rows = (data as MyRequestRow[]) ?? []
     setMyRequests(rows.filter((r) => r.request_status !== 'cancelled'))
+  }, [])
+
+  // loadOffers: (re)fetches the ride offers sent to the signed-in
+  // rider for the "Offers for you" section. Declined and withdrawn
+  // offers are filtered out — they are finished business; pending
+  // offers carry the Accept / Decline buttons and accepted ones stay
+  // visible as a record next to the request they created.
+  const loadOffers = useCallback(async () => {
+    const gen = loadGenRef.current
+    const { data, error } = await supabase.rpc('list_my_offers')
+    if (gen !== loadGenRef.current) return
+    if (error) {
+      setError(error.message)
+      return
+    }
+    const rows = (data as OfferRow[]) ?? []
+    setOffers(
+      rows.filter(
+        (o) => o.offer_status === 'pending' || o.offer_status === 'accepted',
+      ),
+    )
   }, [])
 
   // loadRequests: (re)fetches the request list for one trip. Called on
@@ -176,7 +235,7 @@ export default function TripRequests({
         // keeps its rejection handled even if the trips load throws
         // first and mine is never awaited.
         const mine = (canRide || !profileKnown)
-          ? loadMyRequests().catch((err) => {
+          ? Promise.all([loadMyRequests(), loadOffers()]).catch((err) => {
               if (!cancelled) {
                 setError(err instanceof Error ? err.message : 'Could not load your requests.')
               }
@@ -213,7 +272,7 @@ export default function TripRequests({
       cancelled = true
       loadGenRef.current += 1
     }
-  }, [userId, loadRequests, loadMyRequests, canDrive, canRide, profileKnown, reloadKey])
+  }, [userId, loadRequests, loadMyRequests, loadOffers, canDrive, canRide, profileKnown, reloadKey])
 
   // respond: the Accept / Decline buttons. Calls respond_to_request with
   // the driver's session (the function checks the caller owns the trip),
@@ -238,6 +297,57 @@ export default function TripRequests({
       // Always release the row's buttons, even if the call or the
       // reload threw — otherwise they stay disabled for good.
       setBusyId(null)
+    }
+  }
+
+  // respondToOffer: the Accept / Decline buttons on one ride offer.
+  // Accepting runs the same payment-setup gate as requesting a ride
+  // (Wave 4, always on): respond_to_offer creates an ACCEPTED
+  // request on the spot, so the rider must already have a card saved
+  // for the hold that follows. The database function re-checks the
+  // offer is still pending, the trip is still open and the seats
+  // still fit; on accept it also withdraws the rider's other pending
+  // offers for the same route. Both lists reload in the finally
+  // block, success or failure — the new request appears under
+  // "Requests I sent", a failed answer (say the driver withdrew the
+  // offer a moment ago) refreshes instead of leaving a stale button,
+  // and a reload failure can never be misreported as the answer
+  // itself failing after it already went through.
+  async function respondToOffer(offer: OfferRow, accept: boolean) {
+    setError('')
+    setNotice('')
+    setOfferBusyId(offer.offer_id)
+    try {
+      if (accept) {
+        const paymentBlocker = await riderPaymentBlocker()
+        if (paymentBlocker) {
+          setError(paymentBlocker)
+          return
+        }
+      }
+      const { error } = await supabase.rpc('respond_to_offer', {
+        p_offer_id: offer.offer_id,
+        p_accept: accept,
+      })
+      if (error) {
+        setError(error.message)
+        return
+      }
+      setNotice(
+        accept
+          ? 'Offer accepted — your request is confirmed below. Complete the payment hold on it to secure your seat.'
+          : 'Offer declined.',
+      )
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not answer the offer.')
+    } finally {
+      try {
+        await Promise.all([loadOffers(), loadMyRequests()])
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not reload.')
+      } finally {
+        setOfferBusyId(null)
+      }
     }
   }
 
@@ -297,8 +407,20 @@ export default function TripRequests({
 
   const showTrips = (canDrive || !profile) && trips.length > 0
   const showMine = (canRide || !profile) && myRequests.length > 0
+  // Accepted offers render only while the request they created is
+  // still visible in "Requests I sent" — after the rider cancels
+  // that request it leaves the list, and an accepted-offer row
+  // pointing down at nothing would just confuse.
+  const visibleOffers = offers.filter(
+    (o) =>
+      o.offer_status === 'pending' ||
+      myRequests.some(
+        (r) => r.trip_id === o.trip_id && r.request_status === 'accepted',
+      ),
+  )
+  const showOffers = (canRide || !profile) && visibleOffers.length > 0
 
-  if (!error && !showTrips && !showMine) {
+  if (!error && !showTrips && !showMine && !showOffers) {
     return (
       <>
         {notice && (
@@ -407,19 +529,89 @@ export default function TripRequests({
         </>
       )}
 
-      {showMine && (
+      {showOffers && (
         <>
-          <h3 className="mt-4">Requests I sent</h3>
+          <h3 className="mt-4">Offers for you</h3>
           <Card className="mb-3">
             <ListGroup variant="flush">
-              {myRequests.map((r) => (
+              {visibleOffers.map((o) => (
                 <ListGroup.Item
-                  key={r.request_id}
+                  key={o.offer_id}
                   className="d-flex justify-content-between align-items-center"
                 >
                   <div>
-                    <strong>{r.origin_label ?? 'Origin'}</strong> →{' '}
-                    <strong>{r.destination_label ?? 'Destination'}</strong>
+                    <strong>{o.origin_area ?? 'Origin'}</strong> →{' '}
+                    <strong>{o.destination_area ?? 'Destination'}</strong>
+                    <div style={{ fontSize: '0.9em' }}>
+                      Driver {o.driver_name ?? '—'}
+                      {o.driver_rating != null &&
+                        <> · ★ {Number(o.driver_rating).toFixed(1)}</>}
+                      {o.vehicle_make &&
+                        <> · {o.vehicle_make} {o.vehicle_model}</>}
+                    </div>
+                    <div style={{ fontSize: '0.9em' }}>
+                      Departs {new Date(o.departure_time).toLocaleString()} ·{' '}
+                      {o.available_seats} seat(s) available
+                    </div>
+                    <div>
+                      <Badge bg={o.offer_status === 'accepted' ? 'success' : 'warning'}>
+                        {o.offer_status}
+                      </Badge>
+                      {o.offer_status === 'accepted' && (
+                        <span className="text-muted" style={{ fontSize: '0.9em' }}>
+                          {' '}— find it under “Requests I sent” below
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  {o.offer_status === 'pending' && (
+                    <div className="d-flex gap-2">
+                      <Button
+                        size="sm"
+                        variant="success"
+                        disabled={offerBusyId !== null}
+                        onClick={() => respondToOffer(o, true)}
+                      >
+                        {offerBusyId === o.offer_id ? 'Working…' : 'Accept'}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline-secondary"
+                        disabled={offerBusyId !== null}
+                        onClick={() => respondToOffer(o, false)}
+                      >
+                        Decline
+                      </Button>
+                    </div>
+                  )}
+                </ListGroup.Item>
+              ))}
+            </ListGroup>
+          </Card>
+        </>
+      )}
+
+      {showMine && (
+        <>
+          <h3 className="mt-4">Requests I sent</h3>
+          {myRequests.map((r) => (
+            <Card key={r.request_id} className="mb-3">
+              <Card.Header>
+                <strong>{r.origin_label ?? 'Origin'}</strong> →{' '}
+                <strong>{r.destination_label ?? 'Destination'}</strong>{' '}
+                <Badge bg={r.trip_status === 'posted' ? 'success' : 'secondary'}>
+                  {r.trip_status}
+                </Badge>
+                <div className="text-muted" style={{ fontSize: '0.9em' }}>
+                  Departs {new Date(r.departure_time).toLocaleString()} ·{' '}
+                  {r.seat_requested} seat(s) requested
+                  {r.fare_amount != null &&
+                    <> · fare ${Number(r.fare_amount).toFixed(2)}</>}
+                </div>
+              </Card.Header>
+              <ListGroup variant="flush">
+                <ListGroup.Item className="d-flex justify-content-between align-items-center">
+                  <div>
                     <div style={{ fontSize: '0.9em' }}>
                       Driver {r.driver_name ?? '—'}
                       {r.driver_rating != null &&
@@ -427,25 +619,10 @@ export default function TripRequests({
                       {r.vehicle_make &&
                         <> · {r.vehicle_make} {r.vehicle_model}</>}
                     </div>
-                    <div style={{ fontSize: '0.9em' }}>
-                      Departs {new Date(r.departure_time).toLocaleString()} ·{' '}
-                      {r.seat_requested} seat(s)
-                      {r.fare_amount != null &&
-                        <> · fare ${Number(r.fare_amount).toFixed(2)}</>}
-                    </div>
                     <div>
                       <Badge bg={statusVariant(r.request_status)}>
                         {r.request_status}
                       </Badge>
-                      {(r.request_status === 'pending' ||
-                        r.request_status === 'accepted') && (
-                        <>
-                          {' '}
-                          <Badge bg={r.trip_status === 'posted' ? 'success' : 'secondary'}>
-                            trip: {r.trip_status}
-                          </Badge>
-                        </>
-                      )}
                     </div>
                     {r.request_status === 'accepted' && (
                       <TripPaymentCard requestId={r.request_id} viewer="rider" />
@@ -464,9 +641,9 @@ export default function TripRequests({
                       </Button>
                     )}
                 </ListGroup.Item>
-              ))}
-            </ListGroup>
-          </Card>
+              </ListGroup>
+            </Card>
+          ))}
         </>
       )}
     </>
