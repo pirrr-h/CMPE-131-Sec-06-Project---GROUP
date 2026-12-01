@@ -169,24 +169,35 @@ export default function TripRequests({
   // The offer_id currently being accepted/declined.
   const [offerBusyId, setOfferBusyId] = useState<string | null>(null)
   // loadMyRequests: (re)fetches the signed-in rider's own requests for
-  // the "Requests I sent" section. Every request is shown, including
-  // cancelled ones (with their status badge) — the rider's requested
-  // trips stay visible instead of silently disappearing.
+  // the "Requests I sent" section. Cancelled requests are filtered
+  // out — once a request is cancelled it disappears (Kyaw's call,
+  // 2026-12-01). The render sorts the rest so the current requests
+  // (pending or accepted on a live trip — the ones the rider can
+  // still act on, including withdrawing) come first.
   // Load generation: bumped whenever the effect cleans up (unmount
   // or user change), so a load started for an older session can
   // never write its results — or its error — into the new one.
   const loadGenRef = useRef(0)
 
+  // Load sequence for "Requests I sent": bumped at the start of
+  // every loadMyRequests call, so when two loads overlap in the
+  // same session only the newest one's result (or error) is
+  // applied — an older snapshot resolving late can never bring
+  // back a request that was just cancelled.
+  const myLoadSeqRef = useRef(0)
+
   const loadMyRequests = useCallback(async () => {
     const gen = loadGenRef.current
+    const seq = ++myLoadSeqRef.current
     const { data, error } = await supabase.rpc('list_my_requests')
     if (gen !== loadGenRef.current) return
+    if (seq !== myLoadSeqRef.current) return
     if (error) {
       setError(error.message)
       return
     }
     const rows = (data as MyRequestRow[]) ?? []
-    setMyRequests(rows)
+    setMyRequests(rows.filter((r) => r.request_status !== 'cancelled'))
   }, [])
 
   // loadOffers: (re)fetches the ride offers sent to the signed-in
@@ -423,6 +434,25 @@ export default function TripRequests({
   )
   const showOffers = (canRide || !profile) && visibleOffers.length > 0
 
+  // isCurrentRequest: whether one of the rider's requests is still
+  // live — pending or accepted on a trip that is still posted or
+  // in progress. Covers both flows: a plain request the driver has
+  // not answered yet (no offer involved) and a request born from
+  // accepting a driver offer.
+  const isCurrentRequest = (r: MyRequestRow) =>
+    (r.request_status === 'pending' || r.request_status === 'accepted') &&
+    (r.trip_status === 'posted' || r.trip_status === 'in_progress')
+
+  // The rider's requests in display order: current ones first (the
+  // section the rider acts on — withdraw, pay), then the rest
+  // (declined, and accepted requests on finished trips, which stay
+  // as the payment record). The database order is kept inside each
+  // group.
+  const sortedMine = [
+    ...myRequests.filter(isCurrentRequest),
+    ...myRequests.filter((r) => !isCurrentRequest(r)),
+  ]
+
   if (!error && !showTrips && !showMine && !showOffers) {
     return (
       <>
@@ -597,7 +627,7 @@ export default function TripRequests({
       {showMine && (
         <>
           <h3 className="mt-4">Requests I sent</h3>
-          {myRequests.map((r) => (
+          {sortedMine.map((r) => (
             <Card key={r.request_id} className="mb-3">
               <Card.Header>
                 <strong>{r.origin_label ?? 'Origin'}</strong> →{' '}
