@@ -71,7 +71,7 @@ export default function App() {
             {canRide && <Nav.Link as={Link} to="/lets-go">Let&apos;s Go!</Nav.Link>}
             {canDrive && <Nav.Link as={Link} to="/vehicles">Vehicles</Nav.Link>}
             {canDrive && <Nav.Link as={Link} to="/publish">Publish route</Nav.Link>}
-            {canDrive && <Nav.Link as={Link} to="/requests">Requests</Nav.Link>}
+            {(canDrive || canRide) && <Nav.Link as={Link} to="/requests">Requests</Nav.Link>}
             <Nav.Link as={Link} to="/payments">Payments</Nav.Link>
           </Nav>
           <span className="me-3">{profile?.full_name ?? session.user.email} ({profile?.role})</span>
@@ -85,15 +85,12 @@ export default function App() {
           <Route path="/" element={<Home userId={userId} profile={profile} />} />
           <Route path="/payments" element={<PaymentSetup userId={userId} profile={profile} />} />
           {canRide && <Route path="/lets-go" element={<LetsGo userId={userId} />} />}
-          {canDrive ? (
-            <>
-              <Route path="/vehicles" element={<Vehicles userId={userId} />} />
-              <Route path="/publish" element={<PublishRoute userId={userId} />} />
-              <Route path="/requests" element={<TripRequests userId={userId} />} />
-            </>
-          ) : (
-            <Route path="*" element={<p>Use Home to find a ride.</p>} />
+          {(canDrive || canRide) && (
+            <Route path="/requests" element={<TripRequests userId={userId} profile={profile} />} />
           )}
+          {canDrive && <Route path="/vehicles" element={<Vehicles userId={userId} />} />}
+          {canDrive && <Route path="/publish" element={<PublishRoute userId={userId} />} />}
+          <Route path="*" element={<p>Page not found. Use the menu above.</p>} />
         </Routes>
       </Container>
     </BrowserRouter>
