@@ -1,15 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { Alert, Badge, Button, Card, Col, Form, ListGroup, Row, Spinner } from 'react-bootstrap'
 import { Link, useNavigate } from 'react-router-dom'
-import HomeMap, { type HomeMapMarker } from '../components/HomeMap'
+import HomeMap, { type HomeMapMarker, type RoutePreview } from '../components/HomeMap'
 import type { Profile } from '../lib/useProfile'
 import { supabase } from '../lib/supabase'
 import { driverPayoutBlocker, riderPaymentBlocker } from '../lib/paymentSetup'
 import { geocode, getRoute } from '../lib/geocode'
 import type { Place } from '../lib/geocode'
-import MapView from '../components/MapView'
-import LiveMap from '../components/LiveMap'
 import LiveUpdates from '../components/LiveUpdates'
 import TripPaymentCard from '../components/TripPaymentCard'
 
@@ -84,6 +82,19 @@ interface PublishedTrip {
   destination_address: string
 }
 
+// One of the signed-in driver's own ride offers, for the "Offers
+// you sent" list: every status, with the rider's display name
+// resolved from public_profiles.
+interface SentOffer {
+  offer_id: string
+  trip_id: string
+  route_id: string
+  rider_id: string
+  offer_status: string
+  created_at: string
+  rider_name: string | null
+}
+
 type Mode = 'rider' | 'driver'
 
 export default function Home({ userId, profile }: HomeProps) {
@@ -118,6 +129,31 @@ export default function Home({ userId, profile }: HomeProps) {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [acceptedTripId, setAcceptedTripId] = useState<string | null>(null)
+
+  // The route preview the single Home map is showing (asked for by
+  // one of the forms), or null for the match markers. requestId
+  // makes every Preview click a fresh request.
+  const [preview, setPreview] = useState<RoutePreview | null>(null)
+  const previewSeq = useRef(0)
+
+  // The signed-in driver's own ride offers, keyed by
+  // "trip_id:route_id" — loaded from ride_offers (drivers may read
+  // their own offers) so a match card can show Offer ride / Offer
+  // sent / Withdraw for the right pair.
+  const [offersByKey, setOffersByKey] = useState<
+    Record<string, { offer_id: string; offer_status: string }>
+  >({})
+  // Every offer the driver has sent, newest first, for the "Offers
+  // you sent" list. The list matters because the matching function
+  // stops returning a rider's card as soon as any offer exists for
+  // the pair — without it, a pending offer's Withdraw button would
+  // have nowhere to live after the next reload.
+  const [sentOffers, setSentOffers] = useState<SentOffer[]>([])
+  // Generation counter for offer loads, so a slow earlier load
+  // cannot overwrite a newer one.
+  const offersSeq = useRef(0)
+  // The "trip_id:route_id" whose offer/withdraw call is in flight.
+  const [offeringKey, setOfferingKey] = useState<string | null>(null)
 
   // The rider's accepted request on that trip, which is what the
   // payment card acts on (a hold is placed per request, not per trip).
@@ -307,6 +343,73 @@ export default function Home({ userId, profile }: HomeProps) {
     }
   }, [userId])
 
+  // Loads the signed-in driver's own offers in every status.
+  // Pending and accepted offers also go into the keyed map the
+  // match cards read; the full list feeds the "Offers you sent"
+  // section, which is where an offer stays reachable after the
+  // rider's match card stops being returned. Drivers may read their
+  // own ride_offers rows directly; there is no driver-side list
+  // function. Rider names come from public_profiles; if that lookup
+  // fails the list still loads, with names blank.
+  const loadMyOffers = useCallback(async () => {
+    const seq = ++offersSeq.current
+
+    try {
+      const { data, error: offersError } = await supabase
+        .from('ride_offers')
+        .select('offer_id, trip_id, route_id, rider_id, offer_status, created_at')
+        .eq('driver_id', userId)
+        .order('created_at', { ascending: false })
+
+      if (seq !== offersSeq.current) return
+
+      if (offersError) {
+        setError(offersError.message)
+        return
+      }
+
+      const rows = (data ?? []) as Omit<SentOffer, 'rider_name'>[]
+
+      const riderIds = [...new Set(rows.map((row) => row.rider_id))]
+      const names = new Map<string, string | null>()
+      if (riderIds.length > 0) {
+        const { data: profiles } = await supabase
+          .from('public_profiles')
+          .select('user_id, full_name')
+          .in('user_id', riderIds)
+        for (const profile of (profiles ?? []) as {
+          user_id: string
+          full_name: string | null
+        }[]) {
+          names.set(profile.user_id, profile.full_name)
+        }
+      }
+
+      if (seq !== offersSeq.current) return
+
+      const byKey: Record<string, { offer_id: string; offer_status: string }> = {}
+      for (const row of rows) {
+        if (row.offer_status === 'pending' || row.offer_status === 'accepted') {
+          byKey[`${row.trip_id}:${row.route_id}`] = {
+            offer_id: row.offer_id,
+            offer_status: row.offer_status,
+          }
+        }
+      }
+      setOffersByKey(byKey)
+      setSentOffers(
+        rows.map((row) => ({
+          ...row,
+          rider_name: names.get(row.rider_id) ?? null,
+        })),
+      )
+    } catch (err) {
+      if (seq === offersSeq.current) {
+        setError(err instanceof Error ? err.message : 'Could not load your offers.')
+      }
+    }
+  }, [userId])
+
   // Loads the matches for the chosen mode whenever the mode changes.
   // The loaders reset the loading and message state before fetching,
   // which the set-state-in-effect rule flags; that reset is intentional,
@@ -314,14 +417,18 @@ export default function Home({ userId, profile }: HomeProps) {
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     if (mode === 'rider') void loadRiderMatches()
-    if (mode === 'driver') void loadRiderMatchesForDriver()
-  }, [mode, loadRiderMatches, loadRiderMatchesForDriver])
+    if (mode === 'driver') {
+      void loadRiderMatchesForDriver()
+      void loadMyOffers()
+    }
+  }, [mode, loadRiderMatches, loadRiderMatchesForDriver, loadMyOffers])
 
-  // Leaving Home invalidates any in-flight match load, so it cannot
-  // write state after unmount.
+  // Leaving Home invalidates any in-flight match or offer load, so
+  // it cannot write state after unmount.
   useEffect(() => {
     return () => {
       loadSeq.current += 1
+      offersSeq.current += 1
     }
   }, [])
 
@@ -515,23 +622,165 @@ useEffect(() => {
     }
   }
 
-  const driverMarkers: HomeMapMarker[] = driverMatches.map((match) => ({
-    id: match.trip_id,
-    longitude: Number(match.approx_origin_lng),
-    latitude: Number(match.approx_origin_lat),
-    title: match.driver_name ?? 'Available driver',
-    details: `${match.vehicle_make} ${match.vehicle_model} · ${match.origin_distance_miles} miles away`,
-    color: '#2563eb',
-  }))
+  // Sends a ride offer for one matched rider route through the
+  // database's offer_ride (it checks the trip is the driver's, the
+  // route is open, the seats fit and the preferences match, and it
+  // refuses a duplicate), then reloads the driver's offers.
+  async function offerRide(match: RiderMatch) {
+    const key = `${match.trip_id}:${match.route_id}`
+    setError('')
+    setSuccess('')
+    setOfferingKey(key)
 
-  const riderMarkers: HomeMapMarker[] = riderMatches.map((match) => ({
-    id: `${match.trip_id}:${match.route_id}`,
-    longitude: Number(match.approx_origin_lng),
-    latitude: Number(match.approx_origin_lat),
-    title: match.rider_name ?? 'Potential rider',
-    details: `${match.seats_needed} seat(s) · ${match.origin_distance_miles} miles away`,
-    color: '#16a34a',
-  }))
+    try {
+      const { error: offerError } = await supabase.rpc('offer_ride', {
+        p_trip_id: match.trip_id,
+        p_route_id: match.route_id,
+      })
+
+      if (offerError) {
+        setError(offerError.message)
+        return
+      }
+
+      setSuccess(`Offer sent to ${match.rider_name ?? 'the rider'}.`)
+      await loadMyOffers()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send the offer.')
+    } finally {
+      setOfferingKey(null)
+    }
+  }
+
+  // Withdraws one of the driver's pending offers through
+  // withdraw_offer, then reloads the driver's offers.
+  async function withdrawOffer(match: RiderMatch) {
+    const key = `${match.trip_id}:${match.route_id}`
+    const offer = offersByKey[key]
+    if (!offer) return
+
+    setError('')
+    setSuccess('')
+    setOfferingKey(key)
+
+    try {
+      const { error: withdrawError } = await supabase.rpc('withdraw_offer', {
+        p_offer_id: offer.offer_id,
+      })
+
+      if (withdrawError) {
+        setError(withdrawError.message)
+        return
+      }
+
+      setSuccess('Offer withdrawn.')
+      await loadMyOffers()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not withdraw the offer.')
+    } finally {
+      setOfferingKey(null)
+    }
+  }
+
+  // Withdraws a pending offer from the "Offers you sent" list —
+  // the same withdraw_offer call as the match card's button, for
+  // offers whose match card is no longer being returned.
+  async function withdrawSentOffer(offer: SentOffer) {
+    const key = `${offer.trip_id}:${offer.route_id}`
+    setError('')
+    setSuccess('')
+    setOfferingKey(key)
+
+    try {
+      const { error: withdrawError } = await supabase.rpc('withdraw_offer', {
+        p_offer_id: offer.offer_id,
+      })
+
+      if (withdrawError) {
+        setError(withdrawError.message)
+        return
+      }
+
+      setSuccess('Offer withdrawn.')
+      await loadMyOffers()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not withdraw the offer.')
+    } finally {
+      setOfferingKey(null)
+    }
+  }
+
+  // Asks the single Home map to preview the route between two
+  // addresses (a form's Preview route button) and scrolls the map
+  // into view.
+  function showPreview(origin: string, destination: string) {
+    setPreview({
+      origin,
+      destination,
+      requestId: ++previewSeq.current,
+    })
+    document
+      .getElementById('home-map')
+      ?.scrollIntoView({ behavior: 'smooth' })
+  }
+
+  // Switches the page mode and drops any route preview, which
+  // belonged to the other mode's form.
+  function switchMode(next: Mode) {
+    setPreview(null)
+    setMode(next)
+  }
+
+  // The map markers for the current matches, memoized on the match
+  // lists: HomeMap redraws its markers (and re-fits the camera)
+  // whenever the array identity changes, so rebuilding these on
+  // every render would make unrelated state changes — an offer
+  // being sent, a success message — yank the map around.
+  const driverMarkers: HomeMapMarker[] = useMemo(
+    () =>
+      driverMatches.map((match) => ({
+        id: match.trip_id,
+        longitude: Number(match.approx_origin_lng),
+        latitude: Number(match.approx_origin_lat),
+        title: match.driver_name ?? 'Available driver',
+        details: `${match.vehicle_make} ${match.vehicle_model} · ${match.origin_distance_miles} miles away`,
+        color: '#2563eb',
+      })),
+    [driverMatches],
+  )
+
+  // The rider-side counterpart of driverMarkers, memoized for the
+  // same reason.
+  const riderMarkers: HomeMapMarker[] = useMemo(
+    () =>
+      riderMatches.map((match) => ({
+        id: `${match.trip_id}:${match.route_id}`,
+        longitude: Number(match.approx_origin_lng),
+        latitude: Number(match.approx_origin_lat),
+        title: match.rider_name ?? 'Potential rider',
+        details: `${match.seats_needed} seat(s) · ${match.origin_distance_miles} miles away`,
+        color: '#16a34a',
+      })),
+    [riderMatches],
+  )
+
+  // Handles a click on a map marker: in driver mode it goes to the
+  // Requests page (the rider's card lives in the match list, which
+  // the map does not scroll to); in rider mode it scrolls the
+  // driver's card into view. Stable across renders for the same
+  // reason the marker arrays are memoized.
+  const handleMarkerClick = useCallback(
+    (marker: HomeMapMarker) => {
+      if (mode === 'driver') {
+        navigate('/requests')
+      } else {
+        document
+          .getElementById(`driver-${marker.id}`)
+          ?.scrollIntoView({ behavior: 'smooth' })
+      }
+    },
+    [mode, navigate],
+  )
 
   if (!profile) {
     return (
@@ -553,7 +802,7 @@ useEffect(() => {
               <Card.Body>
                 <Card.Title>Rider</Card.Title>
                 <Card.Text>Find a driver for your trip.</Card.Text>
-                <Button size="lg" onClick={() => setMode('rider')}>
+                <Button size="lg" onClick={() => switchMode('rider')}>
                   Find a ride
                 </Button>
               </Card.Body>
@@ -565,7 +814,7 @@ useEffect(() => {
               <Card.Body>
                 <Card.Title>Driver</Card.Title>
                 <Card.Text>Find riders near your route.</Card.Text>
-                <Button size="lg" variant="success" onClick={() => setMode('driver')}>
+                <Button size="lg" variant="success" onClick={() => switchMode('driver')}>
                   Find riders
                 </Button>
               </Card.Body>
@@ -591,7 +840,7 @@ useEffect(() => {
         {canRide && canDrive && (
           <Button
             variant="outline-secondary"
-            onClick={() => setMode(mode === 'rider' ? 'driver' : 'rider')}
+            onClick={() => switchMode(mode === 'rider' ? 'driver' : 'rider')}
           >
             Switch to {mode === 'rider' ? 'Driver' : 'Rider'}
           </Button>
@@ -601,16 +850,29 @@ useEffect(() => {
       {error && <Alert variant="danger" className="mt-3">{error}</Alert>}
       {success && <Alert variant="success" className="mt-3">{success}</Alert>}
 
+      <div id="home-map" className="mt-4">
+        <HomeMap
+          markers={mode === 'rider' ? driverMarkers : riderMarkers}
+          emptyMessage={
+            loading
+              ? 'Finding matches…'
+              : mode === 'rider'
+                ? 'No matching drivers found yet.'
+                : 'No matching riders found yet.'
+          }
+          onMarkerClick={handleMarkerClick}
+          preview={preview}
+          onClosePreview={() => setPreview(null)}
+          userId={userId}
+          liveTripId={acceptedTripId}
+        />
+      </div>
+
       {acceptedTripId && (
         <>
           {mode === 'rider' && acceptedRequestId && (
             <TripPaymentCard requestId={acceptedRequestId} viewer="rider" />
           )}
-
-          <LiveMap
-            userId={userId}
-            tripId={acceptedTripId}
-          />
 
           <LiveUpdates
             userId={userId}
@@ -622,11 +884,11 @@ useEffect(() => {
 
 
       {canRide && mode === 'rider' && (
-        <RideRequestForm userId={userId} onSaved={() => void loadRiderMatches()} />
+        <RideRequestForm userId={userId} onSaved={() => void loadRiderMatches()} onPreviewRoute={showPreview} />
       )}
 
       {canDrive && mode === 'driver' && (
-        <PublishTripSection userId={userId} onPublished={() => void loadRiderMatchesForDriver()} />
+        <PublishTripSection userId={userId} onPublished={() => void loadRiderMatchesForDriver()} onPreviewRoute={showPreview} />
       )}
 
       {loading ? (
@@ -639,26 +901,6 @@ useEffect(() => {
         </Alert>
       ) : (
         <>
-          <div className="mt-4">
-            <HomeMap
-              markers={mode === 'rider' ? driverMarkers : riderMarkers}
-              emptyMessage={
-                mode === 'rider'
-                  ? 'No matching drivers found yet.'
-                  : 'No matching riders found yet.'
-              }
-              onMarkerClick={(marker) => {
-                if (mode === 'driver') {
-                  navigate('/requests')
-                } else {
-                  document
-                    .getElementById(`driver-${marker.id}`)
-                    ?.scrollIntoView({ behavior: 'smooth' })
-                }
-              }}
-            />
-          </div>
-
           <Row className="g-3 mt-2">
             {mode === 'rider'
               ? driverMatches.map((match) => (
@@ -712,12 +954,117 @@ useEffect(() => {
                           {match.trip_destination_address}
                         </Card.Text>
 
+                        {(() => {
+                          const key = `${match.trip_id}:${match.route_id}`
+                          const offer = offersByKey[key]
+
+                          if (offer?.offer_status === 'accepted') {
+                            return <Badge bg="success">Offer accepted</Badge>
+                          }
+
+                          if (offer?.offer_status === 'pending') {
+                            return (
+                              <>
+                                <Button disabled className="me-2">
+                                  Offer sent
+                                </Button>
+                                <Button
+                                  variant="outline-secondary"
+                                  disabled={offeringKey !== null}
+                                  onClick={() => void withdrawOffer(match)}
+                                >
+                                  Withdraw
+                                </Button>
+                              </>
+                            )
+                          }
+
+                          // A withdrawn or declined offer for this
+                          // pair can never be re-sent (the database
+                          // refuses a second offer row), so a stale
+                          // card still showing for the pair must not
+                          // offer a button that only errors — the
+                          // full state lives in "Offers you sent".
+                          const sent = sentOffers.find(
+                            (o) => `${o.trip_id}:${o.route_id}` === key,
+                          )
+                          if (sent?.offer_status === 'withdrawn') {
+                            return <Badge bg="secondary">Offer withdrawn</Badge>
+                          }
+                          if (sent?.offer_status === 'declined') {
+                            return <Badge bg="danger">Declined</Badge>
+                          }
+
+                          return (
+                            <Button
+                              disabled={offeringKey !== null}
+                              onClick={() => void offerRide(match)}
+                            >
+                              {offeringKey === key ? 'Sending…' : 'Offer ride'}
+                            </Button>
+                          )
+                        })()}
                       </Card.Body>
                     </Card>
                   </Col>
                 ))}
           </Row>
         </>
+      )}
+
+      {canDrive && mode === 'driver' && sentOffers.length > 0 && (
+        <div className="mt-4">
+          <h2 className="h5">Offers you sent</h2>
+          <ListGroup>
+            {sentOffers.map((offer) => {
+              const key = `${offer.trip_id}:${offer.route_id}`
+              return (
+                <ListGroup.Item
+                  key={offer.offer_id}
+                  className="d-flex justify-content-between align-items-center"
+                >
+                  <span>
+                    {offer.rider_name ?? 'Rider'}
+                    <span className="text-muted">
+                      {' '}
+                      · sent {new Date(offer.created_at).toLocaleString()}
+                    </span>
+                  </span>
+                  <span className="d-flex align-items-center gap-2">
+                    {offer.offer_status === 'pending' && (
+                      <>
+                        <Badge bg="warning" text="dark">
+                          Offer sent
+                        </Badge>
+                        <Button
+                          size="sm"
+                          variant="outline-secondary"
+                          disabled={offeringKey !== null}
+                          onClick={() => void withdrawSentOffer(offer)}
+                        >
+                          {offeringKey === key ? 'Withdrawing…' : 'Withdraw'}
+                        </Button>
+                      </>
+                    )}
+                    {offer.offer_status === 'accepted' && (
+                      <Badge bg="success">Offer accepted</Badge>
+                    )}
+                    {offer.offer_status === 'withdrawn' && (
+                      <Badge bg="secondary">Withdrawn</Badge>
+                    )}
+                    {offer.offer_status === 'declined' && (
+                      <Badge bg="danger">Declined</Badge>
+                    )}
+                  </span>
+                </ListGroup.Item>
+              )
+            })}
+          </ListGroup>
+          <small className="text-muted">
+            A withdrawn or declined offer can&apos;t be sent again for the
+            same trip and route — that&apos;s a database rule, not a bug.
+          </small>
+        </div>
       )}
     </>
   )
@@ -726,7 +1073,7 @@ useEffect(() => {
 // RideRequestForm: the old Let's Go page as a Home section. Saves the
 // rider's route (after the payment-setup check and geocoding), then
 // tells Home to reload the matches for the new route.
-function RideRequestForm({ userId, onSaved }: { userId: string; onSaved: () => void }) {
+function RideRequestForm({ userId, onSaved, onPreviewRoute }: { userId: string; onSaved: () => void; onPreviewRoute: (origin: string, destination: string) => void }) {
   const [origin, setOrigin] = useState('')
   const [destination, setDestination] = useState('')
   const [departureDate, setDepartureDate] = useState('')
@@ -896,10 +1243,15 @@ function RideRequestForm({ userId, onSaved }: { userId: string; onSaved: () => v
         </Card.Body>
       </Card>
 
-      <MapView
-        origin={origin}
-        destination={destination}
-      />
+      <Button
+        type="button"
+        variant="outline-primary"
+        className="mt-3"
+        disabled={!origin || !destination}
+        onClick={() => onPreviewRoute(origin, destination)}
+      >
+        Preview route
+      </Button>
     </>
   )
 }
@@ -946,7 +1298,7 @@ function fetchTrips(userId: string) {
     .order('departure_time', { ascending: false })
 }
 
-function PublishTripSection({ userId, onPublished }: { userId: string; onPublished: () => void }) {
+function PublishTripSection({ userId, onPublished, onPreviewRoute }: { userId: string; onPublished: () => void; onPreviewRoute: (origin: string, destination: string) => void }) {
   const [vehicles, setVehicles] = useState<Vehicle[]>([])
   const [trips, setTrips] = useState<PubTrip[]>([])
   const [vehicleId, setVehicleId] = useState('')
@@ -1244,7 +1596,15 @@ function PublishTripSection({ userId, onPublished }: { userId: string; onPublish
           </Form>
         </Card.Body>
       </Card>
-      <MapView origin={origin} destination={destination} />
+      <Button
+        type="button"
+        variant="outline-primary"
+        className="mt-3"
+        disabled={!origin || !destination}
+        onClick={() => onPreviewRoute(origin, destination)}
+      >
+        Preview route
+      </Button>
 
       <h3>My published routes</h3>
       <ListGroup>
