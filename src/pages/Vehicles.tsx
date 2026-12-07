@@ -98,7 +98,6 @@ export default function Vehicles({ userId }: { userId: string }) {
   const [mpg, setMpg] = useState('')
   const [carApiBusy, setCarApiBusy] = useState(false)
   const [carApiMessage, setCarApiMessage] = useState('')
-  const [carApiVerified, setCarApiVerified] = useState(false)
   const [licenseBusy, setLicenseBusy] = useState(false)
   const [licenseNote, setLicenseNote] = useState('')
   const [docForms, setDocForms] = useState<Record<string, DocFormState>>({})
@@ -201,77 +200,79 @@ export default function Vehicles({ userId }: { userId: string }) {
   // reloads both lists.
   async function add(e: FormEvent) {
     e.preventDefault()
-    if (addingVehicle) return
+    if (addingVehicle || carApiBusy) return
     setError('')
     setCarApiMessage('')
     setAddingVehicle(true)
-    try {
-      const lookup = await lookupVehicle()
-      if (!lookup) return
+    setCarApiBusy(true)
 
-      const { error } = await supabase.from('vehicles').insert({
+    try {
+      if (!make.trim() || !model.trim() || !year) {
+        throw new Error('Enter the vehicle year, make, and model first.')
+      }
+
+      const { data, error: lookupError } = await supabase.functions.invoke(
+        'get-vehicle-mpg',
+        { body: { year, make: make.trim(), model: model.trim() } },
+      )
+
+      let carApiData = data as {
+        ok?: boolean
+        error?: string
+        mpg?: number
+        make?: string
+        model?: string
+      } | null
+
+      if (lookupError) {
+        const response = (lookupError as { context?: unknown }).context
+        if (response instanceof Response) {
+          try {
+            carApiData = await response.json()
+          } catch {
+            // Treat an unreadable response as an invalid vehicle.
+          }
+        }
+        throw new Error('Car not found, please input a vehicle that exists.')
+      }
+
+      if (carApiData?.ok === false) {
+        throw new Error('Car not found, please input a vehicle that exists.')
+      }
+
+      if (!carApiData?.mpg || Number(carApiData.mpg) <= 0) {
+        throw new Error('Car not found, please input a vehicle that exists.')
+      }
+
+      const verifiedMake = String(carApiData.make ?? make).trim()
+      const verifiedModel = String(carApiData.model ?? model).trim()
+      const verifiedMpg = Number(carApiData.mpg)
+
+      const { error: insertError } = await supabase.from('vehicles').insert({
         user_id: userId,
-        make,
-        model,
+        make: verifiedMake,
+        model: verifiedModel,
         year,
         seat_count: seatCount,
         car_type: carType,
-        mpg: mpg ? Number(mpg) : null,
+        mpg: verifiedMpg,
       })
-      if (error) {
-        setError(error.message)
-        return
-      }
+
+      if (insertError) throw new Error(insertError.message)
+
+      setCarApiMessage(
+        `Vehicle verified: ${year} ${verifiedMake} ${verifiedModel} (${verifiedMpg} MPG).`,
+      )
       setMake('')
       setModel('')
       setMpg('')
-      setCarApiVerified(false)
       void loadVehicles()
       void loadOverview()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not add the vehicle.')
+    } catch {
+      setCarApiMessage('Car not found, please input a vehicle that exists.')
     } finally {
       setAddingVehicle(false)
-    }
-  }
-
-  async function lookupVehicle(): Promise<boolean> {
-    if (carApiBusy) return false
-    if (!make.trim() || !model.trim() || !year) {
-      setCarApiMessage('Enter the vehicle year, make, and model first.')
-      return false
-    }
-
-    setCarApiBusy(true)
-    setCarApiMessage('')
-    try {
-      const { data, error } = await supabase.functions.invoke('get-vehicle-mpg', {
-        body: { year, make: make.trim(), model: model.trim() },
-      })
-      if (error) throw new Error(error.message)
-      if (!data?.mpg || Number(data.mpg) <= 0) {
-        throw new Error('CarAPI did not return valid MPG data for this vehicle.')
-      }
-
-      const returnedMake = String(data.make ?? make).trim()
-      const returnedModel = String(data.model ?? model).trim()
-      setMake(returnedMake)
-      setModel(returnedModel)
-      setMpg(String(data.mpg))
-      setCarApiVerified(true)
-      setCarApiMessage(
-        `CarAPI verified ${year} ${returnedMake} ${returnedModel} and found ${data.mpg} MPG.`,
-      )
-      return true
-    } catch (err) {
-      setCarApiVerified(false)
-      setCarApiMessage(
-        err instanceof Error ? err.message : 'CarAPI could not verify this vehicle.',
-      )
-      return false
-    } finally {
       setCarApiBusy(false)
-      setAddingVehicle(false)
     }
   }
 
@@ -548,13 +549,13 @@ export default function Vehicles({ userId }: { userId: string }) {
             <Form onSubmit={add}>
               <Row className="g-2">
                 <Col md={4}>
-                  <Form.Control placeholder="Make (Toyota)" required disabled={addingVehicle || carApiBusy} value={make} onChange={(e) => { setMake(e.target.value); setCarApiVerified(false) }} />
+                  <Form.Control placeholder="Make (Toyota)" required disabled={addingVehicle || carApiBusy} value={make} onChange={(e) => setMake(e.target.value)} />
                 </Col>
                 <Col md={4}>
-                  <Form.Control placeholder="Model (Camry)" required disabled={addingVehicle || carApiBusy} value={model} onChange={(e) => { setModel(e.target.value); setCarApiVerified(false) }} />
+                  <Form.Control placeholder="Model (Camry)" required disabled={addingVehicle || carApiBusy} value={model} onChange={(e) => setModel(e.target.value)} />
                 </Col>
                 <Col md={4}>
-                  <Form.Control type="number" min={1980} max={2100} required disabled={addingVehicle || carApiBusy} value={year} onChange={(e) => { setYear(Number(e.target.value)); setCarApiVerified(false) }} />
+                  <Form.Control type="number" min={1980} max={2100} required disabled={addingVehicle || carApiBusy} value={year} onChange={(e) => setYear(Number(e.target.value))} />
                 </Col>
                 <Col md={4}>
                   <Form.Label className="small mb-0">Seats (including driver)</Form.Label>
@@ -575,23 +576,13 @@ export default function Vehicles({ userId }: { userId: string }) {
                 </Col>
               </Row>
               {carApiMessage && (
-                <Alert variant={carApiVerified ? 'success' : 'warning'} className="mt-3 mb-0">
+                <Alert variant={carApiMessage.startsWith('Vehicle verified:') ? 'success' : 'warning'} className="mt-3 mb-0">
                   {carApiMessage}
                 </Alert>
               )}
-              <div className="d-flex gap-2 mt-3">
-                <Button type="button" variant="outline-primary" disabled={addingVehicle || carApiBusy} onClick={() => void lookupVehicle()}>
-                  {carApiBusy ? 'Checking CarAPI…' : 'Check vehicle'}
-                </Button>
-                <Button type="submit" disabled={addingVehicle || carApiBusy || !carApiVerified}>
-                  {addingVehicle ? 'Adding…' : 'Add vehicle'}
-                </Button>
-              </div>
-              {!carApiVerified && (
-                <Form.Text className="d-block mt-2">
-                  Check the vehicle with CarAPI before adding it.
-                </Form.Text>
-              )}
+              <Button type="submit" className="mt-3" disabled={addingVehicle || carApiBusy}>
+                {carApiBusy ? 'Checking vehicle…' : 'Add vehicle'}
+              </Button>
             </Form>
           </Card.Body>
         </Card>

@@ -96,11 +96,12 @@ Deno.serve(async (req) => {
     if (!firstVehicle) {
       return new Response(
         JSON.stringify({
+          ok: false,
+          code: 'VEHICLE_NOT_FOUND',
           error: `No MPG data found for ${year} ${make} ${model}.`,
-          matches: result.data ?? [],
         }),
         {
-          status: 404,
+          status: 200,
           headers: {
             ...corsHeaders,
             'Content-Type': 'application/json',
